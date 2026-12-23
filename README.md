@@ -1,0 +1,23 @@
+# flower-mysql-transactions
+
+Transactions on MySQL, MariaDB and Galera guarded against a rollback the database doesn't report, for
+flower-persistence-mysql, Ephemra, F-Locker and flower-cluster. Depends only on Vert.x.
+
+On Galera, a conflicting commit on another member rolls a transaction back, and the error goes to the client's next
+command. If that's a prepared statement's close, which has no reply, the error is lost: later statements each commit
+on their own, and the COMMIT succeeds with nothing to commit. `GuardedTransactions.run`:
+
+- turns autocommit off for the transaction, so statements after such a rollback don't commit on their own;
+- sets a savepoint right after BEGIN, and releases it with a plain query right before the COMMIT, nothing in
+  between: if it's gone, the transaction is rolled back and fails with `HiddenRollbackException`;
+- restores autocommit only once the transaction has ended, by its COMMIT or a ROLLBACK that succeeded; otherwise it
+  closes the physical connection (`PhysicalConnections`), so the server rolls back what's open and the pool never
+  hands out a connection left with autocommit off.
+
+A COMMIT that wasn't acknowledged fails with `CommitOutcomeUnknownException`.
+
+The test fixtures hold `FaultProxy`, a MySQL protocol proxy that injects faults: lost commits and replies, outages,
+holds, rejected queries, and rollbacks hidden from the client.
+
+The database tests (`GuardedTransactionsIT`) run only when `FLOWER_MYSQL_HOST` is set; the Galera ones also need
+`FLOWER_GALERA_HOST_2`. See `TestDatabases`.
