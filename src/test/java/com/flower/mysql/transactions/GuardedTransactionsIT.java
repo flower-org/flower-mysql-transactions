@@ -4,6 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -27,6 +30,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import java.util.logging.Filter;
+import java.util.logging.Logger;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -233,12 +239,21 @@ public class GuardedTransactionsIT {
     MySQLConnectOptions direct = member1();
     try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
       Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      RecordingObserver observer = new RecordingObserver();
       try {
-        await(GuardedTransactions.run(pool, GuardedTransactionsIT::updateThenInsert));
+        // With an observer: its wire order, asserted below, is the guard's own
+        await(GuardedTransactions.run(pool, OPERATION, observer, GuardedTransactionsIT::updateThenInsert));
         assertAutocommit(pool);
       } finally {
         await(pool.close());
       }
+      TransactionEvent event = observer.single();
+      assertEquals(OPERATION, event.operation());
+      assertEvent(event, TransactionEvent.Outcome.COMMITTED, TransactionEvent.ConnectionDisposition.RETURNED);
+      assertNull(event.failure());
+      assertNull(event.cleanupFailure());
+      assertPositive(event.body(), event);
+      assertPositive(event.commit(), event);
       List<String> commands = guardsCommands(proxy);
       assertEquals("Q:BEGIN", commands.get(1), commands.toString());
       assertEquals("Q:SAVEPOINT " + GuardedTransactions.GUARD, commands.get(2), commands.toString());
@@ -263,14 +278,23 @@ public class GuardedTransactionsIT {
     try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
       CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "UPDATE " + ROW);
       Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      RecordingObserver observer = new RecordingObserver();
       try {
         ExecutionException e =
             assertThrows(
                 ExecutionException.class,
-                () -> await(GuardedTransactions.run(pool, GuardedTransactionsIT::updateThenInsert)));
+                () ->
+                    await(
+                        GuardedTransactions.run(
+                            pool, OPERATION, observer, GuardedTransactionsIT::updateThenInsert)));
         assertInstanceOf(HiddenRollbackException.class, e.getCause(), String.valueOf(e.getCause()));
         applied.get(30, TimeUnit.SECONDS);
         assertAutocommit(pool);
+        TransactionEvent event = observer.single();
+        assertEvent(
+            event, TransactionEvent.Outcome.HIDDEN_ROLLBACK, TransactionEvent.ConnectionDisposition.RETURNED);
+        assertSame(e.getCause(), event.failure());
+        assertPositive(event.commit(), event);
       } finally {
         await(pool.close());
       }
@@ -296,14 +320,21 @@ public class GuardedTransactionsIT {
     MySQLConnectOptions member2 = member2();
     awaitSeen(member2, 0, 0);
     Pool pool = onePool(member2);
+    RecordingObserver observer = new RecordingObserver();
     try {
       ExecutionException e =
           assertThrows(
               ExecutionException.class,
               () ->
-                  await(GuardedTransactions.run(pool, conn -> swallowedConflictThenInsert(conn, member2))));
+                  await(
+                      GuardedTransactions.run(
+                          pool, OPERATION, observer, conn -> swallowedConflictThenInsert(conn, member2))));
       assertInstanceOf(HiddenRollbackException.class, e.getCause(), String.valueOf(e.getCause()));
       assertAutocommit(pool);
+      assertEvent(
+          observer.single(),
+          TransactionEvent.Outcome.HIDDEN_ROLLBACK,
+          TransactionEvent.ConnectionDisposition.RETURNED);
     } finally {
       await(pool.close());
     }
@@ -373,13 +404,22 @@ public class GuardedTransactionsIT {
     try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
       proxy.reject("ROLLBACK");
       Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      RecordingObserver observer = new RecordingObserver();
       try {
         long before = connectionId(pool);
         ExecutionException e =
             assertThrows(
                 ExecutionException.class,
-                () -> await(GuardedTransactions.run(pool, GuardedTransactionsIT::insertThenFail)));
+                () ->
+                    await(
+                        GuardedTransactions.run(pool, OPERATION, observer, GuardedTransactionsIT::insertThenFail)));
         assertEquals(FAILURE, e.getCause().getMessage());
+        TransactionEvent event = observer.single();
+        assertEvent(event, TransactionEvent.Outcome.ROLLED_BACK, TransactionEvent.ConnectionDisposition.DISCARDED);
+        assertSame(e.getCause(), event.failure());
+        assertNotNull(event.cleanupFailure(), "the ROLLBACK's rejection");
+        assertNull(event.disposalFailure());
+        assertEquals(Duration.ZERO, event.commit(), "never got to the COMMIT");
         assertNotEquals(before, connectionId(pool), "the connection was discarded");
         assertAutocommit(pool);
       } finally {
@@ -402,9 +442,15 @@ public class GuardedTransactionsIT {
     try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
       proxy.reject("SET autocommit = 1");
       Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      RecordingObserver observer = new RecordingObserver();
       try {
         long before = connectionId(pool);
-        await(GuardedTransactions.run(pool, GuardedTransactionsIT::updateThenInsert));
+        await(GuardedTransactions.run(pool, OPERATION, observer, GuardedTransactionsIT::updateThenInsert));
+        TransactionEvent event = observer.single();
+        assertEvent(event, TransactionEvent.Outcome.COMMITTED, TransactionEvent.ConnectionDisposition.DISCARDED);
+        assertNull(event.failure());
+        assertNotNull(event.cleanupFailure(), "the restore's rejection");
+        assertNull(event.disposalFailure());
         assertNotEquals(before, connectionId(pool), "the connection was discarded");
         assertAutocommit(pool);
       } finally {
@@ -431,6 +477,7 @@ public class GuardedTransactionsIT {
               .connectingTo(TestDatabases.proxied(direct, proxy))
               .using(Objects.requireNonNull(vertx))
               .build();
+      RecordingObserver observer = new RecordingObserver();
       try {
         ExecutionException e =
             assertThrows(
@@ -439,9 +486,15 @@ public class GuardedTransactionsIT {
                     await(
                         GuardedTransactions.run(
                             pool,
+                            OPERATION,
+                            observer,
                             GuardedTransactionsIT::insertThenFail,
-                            conn -> Future.failedFuture(new IllegalStateException("can't close it")))));
+                            conn -> Future.failedFuture(new IllegalStateException(CANT_CLOSE)))));
         assertEquals(FAILURE, e.getCause().getMessage());
+        TransactionEvent event = observer.single();
+        assertEvent(
+            event, TransactionEvent.Outcome.ROLLED_BACK, TransactionEvent.ConnectionDisposition.DISCARD_FAILED);
+        assertDiscardFailed(event);
         assertThrows(ExecutionException.class, () -> await(pool.getConnection()), "none to give");
         assertEquals(0, inserted(direct), "outstanding, not committed");
       } finally {
@@ -450,6 +503,308 @@ public class GuardedTransactionsIT {
       assertFalse(guardsCommands(proxy).contains("Q:SET autocommit = 1"), "autocommit never restored");
     }
     assertEquals(0, inserted(direct), "rolled back by the server once the connection closed");
+  }
+
+  private static final String CANT_CLOSE = "can't close it";
+
+  /**
+   * The case operators most need to tell apart: the COMMIT is acknowledged, then neither the restore of autocommit
+   * nor the close of the physical connection works. The caller gets the commit's success, the work is durable, and
+   * the event says both: {@code COMMITTED}, with {@code DISCARD_FAILED}.
+   */
+  @Test
+  void aCommitWhoseConnectionCantBeDiscardedIsCommittedWithDiscardFailed() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      proxy.reject("SET autocommit = 1");
+      Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      RecordingObserver observer = new RecordingObserver();
+      try {
+        await(
+            GuardedTransactions.run(
+                pool,
+                OPERATION,
+                observer,
+                GuardedTransactionsIT::updateThenInsert,
+                conn -> Future.failedFuture(new IllegalStateException(CANT_CLOSE))));
+        TransactionEvent event = observer.single();
+        assertEvent(
+            event, TransactionEvent.Outcome.COMMITTED, TransactionEvent.ConnectionDisposition.DISCARD_FAILED);
+        assertNull(event.failure());
+        assertDiscardFailed(event);
+      } finally {
+        await(pool.close());
+      }
+    }
+    assertEquals(2, value(direct), "committed");
+    assertEquals(1, inserted(direct), "committed");
+  }
+
+  /** A COMMIT the server acknowledged, the reply lost: an unknown outcome, the dead connection discarded. */
+  @Test
+  void aLostCommitReplyIsAnUnknownOutcome() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.LOSE_COMMIT_REPLY, "UPDATE " + ROW);
+      Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      RecordingObserver observer = new RecordingObserver();
+      try {
+        ExecutionException e =
+            assertThrows(
+                ExecutionException.class,
+                () ->
+                    await(
+                        GuardedTransactions.run(
+                            pool, OPERATION, observer, GuardedTransactionsIT::updateThenInsert)));
+        assertInstanceOf(CommitOutcomeUnknownException.class, e.getCause(), String.valueOf(e.getCause()));
+        applied.get(30, TimeUnit.SECONDS);
+        TransactionEvent event = observer.single();
+        assertEvent(
+            event, TransactionEvent.Outcome.OUTCOME_UNKNOWN, TransactionEvent.ConnectionDisposition.DISCARDED);
+        assertSame(e.getCause(), event.failure());
+        assertNotNull(event.cleanupFailure(), "the closed connection's");
+        assertNull(event.disposalFailure(), "closing a closed connection succeeds");
+      } finally {
+        await(pool.close());
+      }
+    }
+    assertEquals(2, value(direct), "committed, though the caller can't know it");
+  }
+
+  /** A body that fails, on a healthy connection: rolled back, and the connection given back. */
+  @Test
+  void aFailedBodyIsRolledBackAndItsConnectionReturned() throws Exception {
+    Pool pool = onePool(member1());
+    RecordingObserver observer = new RecordingObserver();
+    try {
+      ExecutionException e =
+          assertThrows(
+              ExecutionException.class,
+              () ->
+                  await(GuardedTransactions.run(pool, OPERATION, observer, GuardedTransactionsIT::insertThenFail)));
+      TransactionEvent event = observer.single();
+      assertEvent(event, TransactionEvent.Outcome.ROLLED_BACK, TransactionEvent.ConnectionDisposition.RETURNED);
+      assertSame(e.getCause(), event.failure());
+      assertNull(event.cleanupFailure());
+      assertEquals(Duration.ZERO, event.commit());
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(0, inserted(member1()));
+  }
+
+  /**
+   * An observer that throws, on the guard's most delicate path, the commit: the transaction commits, the caller gets
+   * its success, the connection goes back clean, and the wire order is the guard's own.
+   */
+  @Test
+  void anObserverThatThrowsChangesNothing() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      TransactionObserver throwing =
+          new TransactionObserver() {
+            @Override
+            public void onTransaction(TransactionEvent event) {
+              throw new IllegalStateException("the observer's own failure");
+            }
+          };
+      try {
+        await(GuardedTransactions.run(pool, OPERATION, throwing, GuardedTransactionsIT::updateThenInsert));
+        assertAutocommit(pool);
+      } finally {
+        await(pool.close());
+      }
+      List<String> commands = guardsCommands(proxy);
+      int release = commands.indexOf(GUARD_RELEASE);
+      assertEquals(
+          List.of(GUARD_RELEASE, "Q:COMMIT", "Q:SET autocommit = 1"),
+          commands.subList(release, release + 3),
+          commands.toString());
+    }
+    assertEquals(2, value(direct));
+    assertEquals(1, inserted(direct));
+  }
+
+  /**
+   * The session cleaned up, but giving the connection back fails: {@code RETURN_FAILED}, with why, and the
+   * acknowledged COMMIT stands, for the caller and in the database.
+   */
+  @Test
+  void aConnectionThatCantBeGivenBackIsReturnFailedAndKeepsTheCommit() throws Exception {
+    Pool pool = onePool(member1());
+    RecordingObserver observer = new RecordingObserver();
+    try {
+      await(
+          GuardedTransactions.run(
+              pool,
+              OPERATION,
+              observer,
+              GuardedTransactionsIT::updateThenInsert,
+              PhysicalConnections::close,
+              // Given back, but reported as failed: as when it closed meanwhile
+              conn ->
+                  conn.close().compose(ignored -> Future.failedFuture(new IllegalStateException(CANT_RETURN)))));
+      TransactionEvent event = observer.single();
+      assertEvent(event, TransactionEvent.Outcome.COMMITTED, TransactionEvent.ConnectionDisposition.RETURN_FAILED);
+      assertNull(event.failure());
+      assertNull(event.cleanupFailure(), "the session was cleaned up");
+      Throwable returnFailure = event.disposalFailure();
+      assertNotNull(returnFailure, event.toString());
+      assertEquals(CANT_RETURN, returnFailure.getMessage());
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(2, value(member1()));
+    assertEquals(1, inserted(member1()));
+  }
+
+  private static final String CANT_RETURN = "can't give it back";
+
+  /**
+   * An observer that throws, and a logger that throws when its failure is logged: Codex's reproduction, where the
+   * logger's failure reached the caller. The commit stands, and the caller gets its success.
+   */
+  @Test
+  void anObserverThatThrowsWithALoggerThatThrowsChangesNothing() throws Exception {
+    Logger logger = Logger.getLogger(GuardedTransactions.class.getName());
+    Filter filter = logger.getFilter();
+    logger.setFilter(
+        record -> {
+          throw new IllegalStateException("logger failed");
+        });
+    GuardedTransactions.logNextObserverFailure();
+    Pool pool = onePool(member1());
+    try {
+      String result =
+          await(
+              GuardedTransactions.run(
+                  pool,
+                  OPERATION,
+                  new TransactionObserver() {
+                    @Override
+                    public void onTransaction(TransactionEvent event) {
+                      throw new IllegalStateException("the observer's own failure");
+                    }
+                  },
+                  conn -> updateThenInsert(conn).map(ignored -> "committed")));
+      assertEquals("committed", result);
+    } finally {
+      logger.setFilter(filter);
+      await(pool.close());
+    }
+    assertEquals(2, value(member1()));
+  }
+
+  /**
+   * After an acknowledged COMMIT, the restore of autocommit fails, so the connection must be discarded, and the
+   * logger throws on the guard's warning, logged before the discard: the discard still happens, the observer gets
+   * one event, and the caller the commit's success. Codex's reproduction, where the discard was skipped.
+   */
+  @Test
+  void aLoggerThatThrowsBeforeADiscardDoesntSkipIt() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      proxy.reject("SET autocommit = 1");
+      Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      RecordingObserver observer = new RecordingObserver();
+      try {
+        long before = connectionId(pool);
+        String result =
+            withThrowingLogger(
+                () ->
+                    GuardedTransactions.run(
+                        pool,
+                        OPERATION,
+                        observer,
+                        conn -> updateThenInsert(conn).map(ignored -> "committed")));
+        assertEquals("committed", result);
+        TransactionEvent event = observer.single();
+        assertEvent(event, TransactionEvent.Outcome.COMMITTED, TransactionEvent.ConnectionDisposition.DISCARDED);
+        assertNotEquals(before, connectionId(pool), "the connection was discarded");
+        assertAutocommit(pool);
+      } finally {
+        await(pool.close());
+      }
+    }
+    assertEquals(2, value(direct));
+    assertEquals(1, inserted(direct));
+  }
+
+  /**
+   * As {@link #aLoggerThatThrowsBeforeADiscardDoesntSkipIt}, and the discard fails too, so the guard logs its severe
+   * error, and the logger throws on that as well: the observer still gets one event, {@code DISCARD_FAILED}, and the
+   * caller the commit's success. Codex's reproduction, where the event was lost, and the caller got a
+   * NullPointerException.
+   */
+  @Test
+  void aLoggerThatThrowsAfterAFailedDiscardLosesNothing() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      proxy.reject("SET autocommit = 1");
+      Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      RecordingObserver observer = new RecordingObserver();
+      try {
+        String result =
+            withThrowingLogger(
+                () ->
+                    GuardedTransactions.run(
+                        pool,
+                        OPERATION,
+                        observer,
+                        conn -> updateThenInsert(conn).map(ignored -> "committed"),
+                        conn -> Future.failedFuture(new IllegalStateException(CANT_CLOSE))));
+        assertEquals("committed", result);
+        TransactionEvent event = observer.single();
+        assertEvent(
+            event, TransactionEvent.Outcome.COMMITTED, TransactionEvent.ConnectionDisposition.DISCARD_FAILED);
+        assertDiscardFailed(event);
+      } finally {
+        await(pool.close());
+      }
+    }
+    assertEquals(2, value(direct));
+    assertEquals(1, inserted(direct));
+  }
+
+  /** Runs {@code transaction} with the guard's logger throwing on every record, and awaits it. */
+  private static <T> T withThrowingLogger(Supplier<Future<T>> transaction) throws Exception {
+    Logger logger = Logger.getLogger(GuardedTransactions.class.getName());
+    Filter filter = logger.getFilter();
+    logger.setFilter(
+        record -> {
+          throw new IllegalStateException("logger failed");
+        });
+    try {
+      return await(transaction.get());
+    } finally {
+      logger.setFilter(filter);
+    }
+  }
+
+  private static final String OPERATION = "it.op";
+
+  private static void assertEvent(
+      TransactionEvent event,
+      TransactionEvent.Outcome outcome,
+      TransactionEvent.ConnectionDisposition connection) {
+    assertEquals(outcome, event.outcome(), event.toString());
+    assertEquals(connection, event.connection(), event.toString());
+    for (Duration phase : List.of(event.checkout(), event.body(), event.commit(), event.cleanup())) {
+      assertFalse(phase.isNegative(), event.toString());
+    }
+  }
+
+  private static void assertPositive(Duration duration, TransactionEvent event) {
+    assertTrue(duration.compareTo(Duration.ZERO) > 0, event.toString());
+  }
+
+  /** Both failures, each as it was: the session's cleanup's, and the discard's. */
+  private static void assertDiscardFailed(TransactionEvent event) {
+    assertNotNull(event.cleanupFailure(), event.toString());
+    Throwable discard = event.disposalFailure();
+    assertNotNull(discard, event.toString());
+    assertEquals(CANT_CLOSE, discard.getMessage(), event.toString());
   }
 
   private static long connectionId(Pool pool) throws Exception {
