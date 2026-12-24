@@ -1,12 +1,10 @@
 package com.flower.mysql.transactions;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-
 import java.util.ArrayList;
 import java.util.List;
 
 /** Records each transaction event, for tests. */
-final class RecordingObserver implements TransactionObserver {
+public final class RecordingObserver implements TransactionObserver {
   private final List<TransactionEvent> events = new ArrayList<>();
 
   @Override
@@ -14,14 +12,22 @@ final class RecordingObserver implements TransactionObserver {
     events.add(event);
   }
 
-  synchronized List<TransactionEvent> events() {
+  /** Every event recorded so far, in order. */
+  public synchronized List<TransactionEvent> events() {
     return List.copyOf(events);
   }
 
   /** The one event recorded: one attempt, one event. */
-  TransactionEvent single() {
+  public TransactionEvent single() {
     List<TransactionEvent> recorded = events();
-    assertEquals(1, recorded.size(), "events: " + recorded);
+    if (recorded.size() != 1) {
+      throw new AssertionError("expected one event, got: " + recorded);
+    }
     return recorded.get(0);
+  }
+
+  /** Each recorded event's operation, in order. */
+  public List<String> operations() {
+    return events().stream().map(TransactionEvent::operation).toList();
   }
 }
