@@ -13,7 +13,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.mysqlclient.MySQLConnection;
 import io.vertx.mysqlclient.MySQLException;
@@ -48,7 +47,11 @@ import org.junit.jupiter.api.Timeout;
  * member reports it to the client's next command, with error 1213. Reported to the COMMIT, it fails it. But
  * reported to a prepared statement's close, which has no reply, it's lost: the session is left outside any
  * transaction, the client's later statements each commit on their own, and its COMMIT succeeds, with nothing to
- * commit. Vert.x closes each prepared statement it doesn't cache right after running it.
+ * commit. Vert.x closes each prepared statement it doesn't cache right after running it. With its cache on, it closes
+ * one only to make room for another, but that may be in a transaction too: the guard is needed either way.
+ *
+ * <p>The statements closed on purpose here are prepared with {@link SqlConnection#prepare}, which never uses the cache,
+ * so these tests do the same with it on or off (see {@link TestDatabases#cachingStatements}).
  *
  * <p>The Galera tests need {@code FLOWER_GALERA_HOST_2} (see {@link TestDatabases}). The others check, on any
  * database, that {@link FaultProxy}'s {@link FaultProxy.Fault#HIDDEN_ROLLBACK} and {@link
@@ -74,7 +77,7 @@ public class GuardedTransactionsIT {
     String host = System.getenv("FLOWER_MYSQL_HOST");
     assumeTrue(host != null, "FLOWER_MYSQL_HOST not set");
     vertx = Vertx.vertx();
-    member1 = TestDatabases.connectOptions(host);
+    member1 = TestDatabases.cachingStatements(TestDatabases.connectOptions(host));
     SqlConnection conn = connect(member1);
     try {
       for (String table : new String[] {ROW, INSERTED}) {
@@ -472,7 +475,7 @@ public class GuardedTransactionsIT {
     try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
       proxy.reject("ROLLBACK");
       Pool pool =
-          MySQLBuilder.pool()
+          TestDatabases.pool()
               .with(new PoolOptions().setMaxSize(1).setConnectionTimeout(2).setConnectionTimeoutUnit(TimeUnit.SECONDS))
               .connectingTo(TestDatabases.proxied(direct, proxy))
               .using(Objects.requireNonNull(vertx))
@@ -820,7 +823,7 @@ public class GuardedTransactionsIT {
 
   /** A pool of one connection: each use reuses the last one's. */
   private static Pool onePool(MySQLConnectOptions options) {
-    return MySQLBuilder.pool()
+    return TestDatabases.pool()
         .with(new PoolOptions().setMaxSize(1))
         .connectingTo(options)
         .using(Objects.requireNonNull(vertx))
@@ -887,7 +890,7 @@ public class GuardedTransactionsIT {
     String host2 = System.getenv("FLOWER_GALERA_HOST_2");
     assumeTrue(host2 != null, "FLOWER_GALERA_HOST_2 not set");
     String port2 = TestDatabases.env("FLOWER_GALERA_PORT_2", String.valueOf(member1().getPort()));
-    return TestDatabases.connectOptions(host2).setPort(Integer.parseInt(port2));
+    return TestDatabases.cachingStatements(TestDatabases.connectOptions(host2)).setPort(Integer.parseInt(port2));
   }
 
   private static SqlConnection connect(MySQLConnectOptions options) throws Exception {

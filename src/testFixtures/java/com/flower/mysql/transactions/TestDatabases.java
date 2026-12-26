@@ -1,6 +1,10 @@
 package com.flower.mysql.transactions;
 
+import io.vertx.core.net.NetClientOptions;
+import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
+import io.vertx.sqlclient.ClientBuilder;
+import io.vertx.sqlclient.Pool;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -11,6 +15,19 @@ import java.util.concurrent.TimeUnit;
 public final class TestDatabases {
   private TestDatabases() {}
 
+  /**
+   * {@code options}, with the driver's prepared statement cache on, as recommended to applications; off if {@code
+   * FLOWER_IT_CACHE_STATEMENTS} is {@code 0}. For every module's integration tests, so they can run either way.
+   * {@link #connectOptions} leaves the cache off, the driver's default: the benchmarks set it themselves.
+   */
+  public static MySQLConnectOptions cachingStatements(MySQLConnectOptions options) {
+    String setting = env("FLOWER_IT_CACHE_STATEMENTS", "1");
+    if (!setting.equals("0") && !setting.equals("1")) {
+      throw new IllegalArgumentException("FLOWER_IT_CACHE_STATEMENTS must be 0 or 1, not " + setting);
+    }
+    return options.setCachePreparedStatements(setting.equals("1"));
+  }
+
   /** The options to connect to {@code host}, with the environment's port, database, user and password. */
   public static MySQLConnectOptions connectOptions(String host) {
     return new MySQLConnectOptions()
@@ -18,9 +35,12 @@ public final class TestDatabases {
         .setPort(Integer.parseInt(env("FLOWER_MYSQL_PORT", "3306")))
         .setDatabase(env("FLOWER_MYSQL_DATABASE", "flower"))
         .setUser(env("FLOWER_MYSQL_USER", "flower"))
-        .setPassword(env("FLOWER_MYSQL_PASSWORD", "flower"))
-        .setIdleTimeout(30)
-        .setIdleTimeoutUnit(TimeUnit.SECONDS);
+        .setPassword(env("FLOWER_MYSQL_PASSWORD", "flower"));
+  }
+
+  /** The builder of a pool whose connections have the tests' idle timeout, 30 s. */
+  public static ClientBuilder<Pool> pool() {
+    return MySQLBuilder.pool().with(new NetClientOptions().setIdleTimeout(30).setIdleTimeoutUnit(TimeUnit.SECONDS));
   }
 
   /** The variable {@code name}, or {@code fallback} if it isn't set. */

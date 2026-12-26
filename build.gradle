@@ -18,9 +18,9 @@ repositories {
 
 dependencies {
     // Only Vert.x: shared by flower-persistence-mysql, Ephemra, F-Locker and flower-cluster
-    api 'io.vertx:vertx-mysql-client:4.5.38'
-    api 'io.vertx:vertx-sql-client:4.5.38'
-    api 'io.vertx:vertx-core:4.5.38'
+    api 'io.vertx:vertx-mysql-client:5.2.5'
+    api 'io.vertx:vertx-sql-client:5.2.5'
+    api 'io.vertx:vertx-core:5.2.5'
 
     implementation 'com.google.code.findbugs:jsr305:3.0.2'
 

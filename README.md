@@ -14,10 +14,16 @@ on their own, and the COMMIT succeeds with nothing to commit. `GuardedTransactio
   closes the physical connection (`PhysicalConnections`), so the server rolls back what's open and the pool never
   hands out a connection left with autocommit off.
 
+The driver's prepared statement cache, recommended for every pool
+(see [flower-persistence-mysql's README](../flower-persistence-mysql/README.md#connections)), makes closes rare but
+doesn't rule them out: the driver closes a statement to make room for another, also in a transaction. The guard is
+needed either way.
+
 A COMMIT that wasn't acknowledged fails with `CommitOutcomeUnknownException`.
 
 The test fixtures hold `FaultProxy`, a MySQL protocol proxy that injects faults: lost commits and replies, outages,
 holds, rejected queries, and rollbacks hidden from the client.
 
 The database tests (`GuardedTransactionsIT`) run only when `FLOWER_MYSQL_HOST` is set; the Galera ones also need
-`FLOWER_GALERA_HOST_2`. See `TestDatabases`.
+`FLOWER_GALERA_HOST_2`. See `TestDatabases`. Every module's database tests run with the prepared statement cache on;
+`FLOWER_IT_CACHE_STATEMENTS=0` turns it off.
