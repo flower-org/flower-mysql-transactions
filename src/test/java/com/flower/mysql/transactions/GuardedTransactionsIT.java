@@ -23,12 +23,16 @@ import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.Tuple;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Filter;
 import java.util.logging.Logger;
@@ -60,13 +64,15 @@ import org.junit.jupiter.api.Timeout;
  * <p>Then the guard ({@link GuardedTransactions#run}), against both: a hidden rollback fails the transaction, and
  * nothing of it commits; and its cleanup, when the session can't be cleaned up.
  *
- * <p>Uses {@link TestDatabases}' environment, and two tables of its own, {@code tx_it_row} and {@code
- * tx_it_insert}.
+ * <p>Uses {@link TestDatabases}' environment, and tables of its own: {@code tx_it_row}, {@code tx_it_insert}, and
+ * {@code tx_it_child}, whose row references one of {@code tx_it_parent}.
  */
 @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 public class GuardedTransactionsIT {
   private static final String ROW = "`tx_it_row`";
   private static final String INSERTED = "`tx_it_insert`";
+  private static final String PARENT = "`tx_it_parent`";
+  private static final String CHILD = "`tx_it_child`";
   private static final String UPDATE = "UPDATE " + ROW + " SET v = ? WHERE id = 1";
 
   @Nullable private static Vertx vertx;
@@ -80,11 +86,17 @@ public class GuardedTransactionsIT {
     member1 = TestDatabases.cachingStatements(TestDatabases.connectOptions(host));
     SqlConnection conn = connect(member1);
     try {
-      for (String table : new String[] {ROW, INSERTED}) {
+      for (String table : new String[] {ROW, INSERTED, CHILD, PARENT}) {
         await(conn.query("DROP TABLE IF EXISTS " + table).execute());
       }
       await(conn.query("CREATE TABLE " + ROW + " (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB").execute());
       await(conn.query("CREATE TABLE " + INSERTED + " (id INT PRIMARY KEY) ENGINE=InnoDB").execute());
+      await(conn.query("CREATE TABLE " + PARENT + " (id INT PRIMARY KEY) ENGINE=InnoDB").execute());
+      await(
+          conn.query(
+                  "CREATE TABLE " + CHILD + " (id INT PRIMARY KEY, parent_id INT NOT NULL, FOREIGN KEY (parent_id)"
+                      + " REFERENCES " + PARENT + " (id)) ENGINE=InnoDB")
+              .execute());
     } finally {
       await(conn.close());
     }
@@ -97,12 +109,14 @@ public class GuardedTransactionsIT {
     }
   }
 
-  /** The row at 0, nothing inserted. */
+  /** The row at 0, nothing inserted, a parent and its child. */
   @BeforeEach
   void reset() throws Exception {
     SqlConnection conn = connect(member1());
     try {
       await(conn.query("DELETE FROM " + INSERTED).execute());
+      await(conn.query("INSERT IGNORE INTO " + PARENT + " VALUES (1)").execute());
+      await(conn.query("INSERT IGNORE INTO " + CHILD + " VALUES (1, 1)").execute());
       await(conn.query("REPLACE INTO " + ROW + " VALUES (1, 0)").execute());
     } finally {
       await(conn.close());
@@ -383,6 +397,370 @@ public class GuardedTransactionsIT {
     List<String> commands = proxy.forwardedFrom("SET autocommit = 0");
     int next = commands.indexOf("Q:" + AUTOCOMMIT);
     return next < 0 ? commands : commands.subList(0, next);
+  }
+
+  // ---------------- A body that fails ----------------
+
+  private static final String DELETE_CHILD = "DELETE FROM " + CHILD + " WHERE id = ?";
+  private static final String DELETE_PARENT = "DELETE FROM " + PARENT + " WHERE id = ?";
+  private static final String GUARD_CHECK = "Q:ROLLBACK TO SAVEPOINT " + GuardedTransactions.GUARD;
+  private static final int FOREIGN_KEY = 1451;
+
+  /** As a node's cleanup deletes its row, then its lock. */
+  private static Future<Void> deleteChildThenParent(SqlConnection conn) {
+    return conn.preparedQuery(DELETE_CHILD)
+        .execute(Tuple.of(1))
+        .compose(ignored -> conn.preparedQuery(DELETE_PARENT).execute(Tuple.of(1)))
+        .mapEmpty();
+  }
+
+  /**
+   * A rollback hidden after the child's delete brings it back, so the parent's fails its foreign key, error 1451: a
+   * consequence. The transaction fails with {@link HiddenRollbackException}, the 1451 suppressed in it.
+   */
+  @Test
+  void aForeignKeyErrorAfterAHiddenRollbackIsReportedAsTheRollback() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, DELETE_CHILD);
+      Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      try {
+        long before = connectionId(pool);
+        assertForeignKeySuppressed(
+            failure(
+                pool,
+                GuardedTransactionsIT::deleteChildThenParent,
+                TransactionEvent.Outcome.HIDDEN_ROLLBACK));
+        applied.get(30, TimeUnit.SECONDS);
+        assertEquals(before, connectionId(pool), "the connection was given back");
+        assertAutocommit(pool);
+        // The same transaction, retried on the same connection, succeeds
+        await(
+            GuardedTransactions.run(
+                pool,
+                conn ->
+                    deleteChildThenParent(conn)
+                        .compose(ignored -> conn.query("INSERT INTO " + PARENT + " VALUES (1)").execute())
+                        .compose(ignored -> conn.query("INSERT INTO " + CHILD + " VALUES (1, 1)").execute())));
+      } finally {
+        await(pool.close());
+      }
+      assertEquals(1, Collections.frequency(proxy.forwardedFrom("SET autocommit = 0"), GUARD_CHECK));
+    }
+    assertEquals(1, single(direct, "SELECT COUNT(*) FROM " + CHILD));
+  }
+
+  /** The control: without a rollback, a foreign key's error is itself, and what the body did is undone. */
+  @Test
+  void aGenuineForeignKeyErrorIsReportedAsItIs() throws Exception {
+    Pool pool = onePool(member1());
+    try {
+      Throwable failure =
+          failure(
+              pool,
+              conn ->
+                  conn.preparedQuery(INSERT)
+                      .execute(Tuple.of(1))
+                      .compose(ignored -> conn.preparedQuery(DELETE_PARENT).execute(Tuple.of(1)))
+                      .mapEmpty(),
+              TransactionEvent.Outcome.ROLLED_BACK);
+      assertCode(FOREIGN_KEY, failure);
+      assertAutocommit(pool);
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(0, inserted(member1()));
+  }
+
+  /** The check itself rejected: the body's own error, and the connection reusable. */
+  @Test
+  void aRejectedCheckLeavesTheBodysError() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      proxy.reject("ROLLBACK TO SAVEPOINT " + GuardedTransactions.GUARD);
+      Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      try {
+        Throwable failure =
+            failure(
+                pool,
+                conn -> conn.preparedQuery(DELETE_PARENT).execute(Tuple.of(1)).mapEmpty(),
+                TransactionEvent.Outcome.ROLLED_BACK);
+        assertCode(FOREIGN_KEY, failure);
+        assertAutocommit(pool);
+      } finally {
+        await(pool.close());
+      }
+    }
+  }
+
+  /**
+   * A lock wait that times out stays one, error 1205: with {@code innodb_rollback_on_timeout} the server rolls the
+   * whole transaction back, guard included, so a check would call it a hidden rollback. Run it with the setting on
+   * too: it's the server's, not the session's.
+   */
+  @Test
+  void aLockWaitTimeoutStaysOne() throws Exception {
+    Pool pool = onePool(member1());
+    SqlConnection blocker = connect(member1());
+    try {
+      Transaction blocking = await(blocker.begin());
+      await(blocker.preparedQuery(UPDATE).execute(Tuple.of(5)));
+      Throwable failure =
+          failure(
+              pool,
+              conn ->
+                  conn.query("SET SESSION innodb_lock_wait_timeout = 1")
+                      .execute()
+                      .compose(ignored -> updateThenInsert(conn)),
+              TransactionEvent.Outcome.ROLLED_BACK);
+      assertCode(1205, failure);
+      assertAutocommit(pool);
+      await(blocking.rollback());
+    } finally {
+      await(blocker.close());
+      await(pool.close());
+    }
+    assertEquals(0, value(member1()));
+    assertEquals(0, inserted(member1()));
+  }
+
+  /** Inserts 1, then updates the row where it's at 2, which matches it only if the transaction set it. */
+  private static Future<Void> insertThenUpdateNone(SqlConnection conn, AtomicBoolean diagnosed) {
+    return conn.preparedQuery(INSERT)
+        .execute(Tuple.of(1))
+        .compose(
+            ignored ->
+                conn.preparedQuery("UPDATE " + ROW + " SET v = 3 WHERE id = 1 AND v = ?").execute(Tuple.of(2)))
+        .compose(
+            updated -> {
+              assertEquals(0, updated.rowCount());
+              return GuardedTransactions.failAfterCheck(
+                  diagnosing -> {
+                    diagnosed.set(true);
+                    return diagnosing
+                        .query("SELECT COUNT(*) FROM " + INSERTED)
+                        .execute()
+                        .map(rows -> new IllegalStateException("inserted " + rows.iterator().next().getInteger(0)));
+                  });
+            });
+  }
+
+  /** An update that matched no row: the reason is read once the body's insert is undone, and nothing commits. */
+  @Test
+  void theReasonIsReadWithTheBodysWritesUndone() throws Exception {
+    Pool pool = onePool(member1());
+    AtomicBoolean diagnosed = new AtomicBoolean();
+    try {
+      Throwable failure =
+          failure(pool, conn -> insertThenUpdateNone(conn, diagnosed), TransactionEvent.Outcome.ROLLED_BACK);
+      assertEquals("inserted 0", failure.getMessage());
+      assertTrue(diagnosed.get());
+      assertAutocommit(pool);
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(0, inserted(member1()));
+  }
+
+  /**
+   * A diagnosis that writes, against its contract, then every ROLLBACK rejected: its write is outstanding, after the
+   * check, so the connection is discarded, autocommit never restored, and the server rolls it back.
+   */
+  @Test
+  void aDiagnosisThatWritesCommitsNothingEvenIfTheRollbackFails() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      proxy.reject("ROLLBACK");
+      Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      RecordingObserver observer = new RecordingObserver();
+      try {
+        long before = connectionId(pool);
+        ExecutionException e =
+            assertThrows(
+                ExecutionException.class,
+                () ->
+                    await(
+                        GuardedTransactions.run(
+                            pool,
+                            OPERATION,
+                            observer,
+                            conn ->
+                                GuardedTransactions.<Void>failAfterCheck(
+                                    diagnosing ->
+                                        diagnosing
+                                            .preparedQuery(INSERT)
+                                            .execute(Tuple.of(1))
+                                            .map(ignored -> new IllegalStateException(FAILURE))))));
+        assertEquals(FAILURE, e.getCause().getMessage());
+        assertEvent(
+            observer.single(),
+            TransactionEvent.Outcome.ROLLED_BACK,
+            TransactionEvent.ConnectionDisposition.DISCARDED);
+        assertNotEquals(before, connectionId(pool), "the connection was discarded");
+        assertAutocommit(pool);
+      } finally {
+        await(pool.close());
+      }
+      List<String> commands = guardsCommands(proxy);
+      assertTrue(commands.contains("E:" + INSERT), "the diagnosis wrote: " + commands);
+      assertFalse(commands.contains("Q:SET autocommit = 1"), "autocommit never restored: " + commands);
+    }
+    assertEquals(0, inserted(direct));
+  }
+
+  /** The update matched no row because of a hidden rollback: reported as that, without reading a reason. */
+  @Test
+  void noReasonIsReadAfterAHiddenRollback() throws Exception {
+    MySQLConnectOptions direct = member1();
+    AtomicBoolean diagnosed = new AtomicBoolean();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, UPDATE);
+      Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+      try {
+        Throwable failure =
+            failure(
+                pool,
+                conn ->
+                    conn.preparedQuery(UPDATE)
+                        .execute(Tuple.of(2))
+                        .compose(ignored -> insertThenUpdateNone(conn, diagnosed)),
+                TransactionEvent.Outcome.HIDDEN_ROLLBACK);
+        assertInstanceOf(HiddenRollbackException.class, failure, String.valueOf(failure));
+        applied.get(30, TimeUnit.SECONDS);
+        assertFalse(diagnosed.get(), "no reason read in another transaction");
+        assertAutocommit(pool);
+      } finally {
+        await(pool.close());
+      }
+    }
+    assertEquals(0, value(direct));
+    assertEquals(0, inserted(direct));
+  }
+
+  /**
+   * A real conflict on Galera, swallowed by a statement's close, then a foreign key's error as its consequence:
+   * reported as a hidden rollback.
+   */
+  @Test
+  void onGaleraAForeignKeyErrorAfterASwallowedConflictIsReportedAsTheRollback() throws Exception {
+    MySQLConnectOptions member2 = member2();
+    awaitSeen(member2, 0, 0);
+    Pool pool = onePool(member2);
+    try {
+      assertForeignKeySuppressed(
+          failure(
+              pool,
+              conn ->
+                  conn.prepare(UPDATE)
+                      .compose(
+                          update ->
+                              update
+                                  .query()
+                                  .execute(Tuple.of(2))
+                                  .compose(ignored -> conn.query("DELETE FROM " + CHILD + " WHERE id = 1").execute())
+                                  .compose(ignored -> offEventLoop(() -> conflictingCommitOnMember1(member2)))
+                                  .compose(ignored -> update.close()))
+                      .compose(ignored -> conn.preparedQuery(DELETE_PARENT).execute(Tuple.of(1)))
+                      .mapEmpty(),
+              TransactionEvent.Outcome.HIDDEN_ROLLBACK));
+      assertAutocommit(pool);
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(1, value(member2), "the winner's");
+    assertEquals(1, single(member2, "SELECT COUNT(*) FROM " + CHILD), "nothing of the loser's committed");
+  }
+
+  /**
+   * A real conflict on Galera after a genuine error, still to be reported when the guard is checked: whichever way
+   * the member answers the check, the transaction fails as one to retry, error 1213 or {@link
+   * HiddenRollbackException}, not with the error, which a retry may not meet.
+   */
+  @Test
+  void onGaleraAConflictStillToBeReportedIsFoundByTheCheck() throws Exception {
+    assertPendingConflictFound(
+        (conn, member2) ->
+            conn.preparedQuery(INSERT)
+                .execute(Tuple.of(1))
+                .compose(ignored -> conn.preparedQuery(INSERT).execute(Tuple.of(1)))
+                .recover(
+                    duplicate ->
+                        offEventLoop(() -> conflictingCommitOnMember1(member2))
+                            .compose(ignored -> Future.failedFuture(duplicate)))
+                .mapEmpty());
+  }
+
+  /** As {@link #onGaleraAConflictStillToBeReportedIsFoundByTheCheck}, for a body whose reason is still to be read. */
+  @Test
+  void onGaleraNoReasonIsReadWithAConflictStillToBeReported() throws Exception {
+    AtomicBoolean diagnosed = new AtomicBoolean();
+    assertPendingConflictFound(
+        (conn, member2) ->
+            offEventLoop(() -> conflictingCommitOnMember1(member2))
+                .compose(
+                    ignored ->
+                        GuardedTransactions.failAfterCheck(
+                            diagnosing -> {
+                              diagnosed.set(true);
+                              return Future.succeededFuture(new IllegalStateException("diagnosed"));
+                            })));
+    assertFalse(diagnosed.get());
+  }
+
+  private static void assertPendingConflictFound(
+      BiFunction<SqlConnection, MySQLConnectOptions, Future<Void>> afterUpdate) throws Exception {
+    MySQLConnectOptions member2 = member2();
+    awaitSeen(member2, 0, 0);
+    Pool pool = onePool(member2);
+    RecordingObserver observer = new RecordingObserver();
+    try {
+      ExecutionException e =
+          assertThrows(
+              ExecutionException.class,
+              () ->
+                  await(
+                      GuardedTransactions.run(
+                          pool,
+                          OPERATION,
+                          observer,
+                          conn ->
+                              conn.preparedQuery(UPDATE)
+                                  .execute(Tuple.of(2))
+                                  .compose(ignored -> afterUpdate.apply(conn, member2)))));
+      if (!(e.getCause() instanceof HiddenRollbackException)) {
+        assertConflict(e);
+      }
+      assertSame(e.getCause(), observer.single().failure());
+      assertAutocommit(pool);
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(1, value(member2), "the winner's");
+    assertEquals(0, inserted(member2), "nothing of the loser's committed");
+  }
+
+  /** What the transaction running {@code body} fails with, observed once, its connection given back. */
+  private static Throwable failure(
+      Pool pool, Function<SqlConnection, Future<Void>> body, TransactionEvent.Outcome outcome) {
+    RecordingObserver observer = new RecordingObserver();
+    ExecutionException e =
+        assertThrows(
+            ExecutionException.class, () -> await(GuardedTransactions.run(pool, OPERATION, observer, body)));
+    TransactionEvent event = observer.single();
+    assertEvent(event, outcome, TransactionEvent.ConnectionDisposition.RETURNED);
+    assertSame(e.getCause(), event.failure());
+    return e.getCause();
+  }
+
+  private static void assertForeignKeySuppressed(Throwable failure) {
+    assertInstanceOf(HiddenRollbackException.class, failure, String.valueOf(failure));
+    assertEquals(1, failure.getSuppressed().length, "the body's own error");
+    assertCode(FOREIGN_KEY, failure.getSuppressed()[0]);
+  }
+
+  private static void assertCode(int code, Throwable failure) {
+    MySQLException error = assertInstanceOf(MySQLException.class, failure, String.valueOf(failure));
+    assertEquals(code, error.getErrorCode(), error.getMessage());
   }
 
   // ---------------- The guard's cleanup ----------------

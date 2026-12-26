@@ -25,8 +25,10 @@ import javax.annotation.Nullable;
  *   <li>{@code commit}: the guard's release and the COMMIT; zero if the attempt didn't get there
  *   <li>{@code failure}: the transaction's, as the caller gets it; null if it committed
  *   <li>{@code connection}: what became of the connection
- *   <li>{@code cleanup}: from the end of the body or the commit to the connection's disposition: a ROLLBACK if any,
- *       restoring autocommit, and giving the connection back or discarding it
+ *   <li>{@code cleanup}: from the end of the body or the commit to the connection's disposition: after a failed body,
+ *       the check for a hidden rollback and reading the reason, if any (see {@link
+ *       GuardedTransactions#failAfterCheck}); a ROLLBACK if any, restoring autocommit, and giving the connection back
+ *       or discarding it
  *   <li>{@code cleanupFailure}: why the session couldn't be cleaned up, so its connection was discarded; null if it
  *       was cleaned up, or the connection never acquired
  *   <li>{@code disposalFailure}: why giving the connection back ({@code RETURN_FAILED}) or discarding it ({@code

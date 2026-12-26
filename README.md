@@ -10,6 +10,11 @@ on their own, and the COMMIT succeeds with nothing to commit. `GuardedTransactio
 - turns autocommit off for the transaction, so statements after such a rollback don't commit on their own;
 - sets a savepoint right after BEGIN, and releases it with a plain query right before the COMMIT, nothing in
   between: if it's gone, the transaction is rolled back and fails with `HiddenRollbackException`;
+- if the caller's statements fail with a database error, checks the savepoint before reporting it, with `ROLLBACK TO
+  SAVEPOINT`: after a hidden rollback, the error may be a mere consequence, e.g. a foreign key's (1451) as deleted rows
+  are back. Then the transaction fails with `HiddenRollbackException`, the error suppressed in it. Errors that say the
+  transaction may have rolled back (1213, 1020, 1205, 1206) are reported as they are, and other failures, such as a
+  refusal, aren't checked. A caller whose update matched no row returns `failAfterCheck`: it checks too, then reads why;
 - restores autocommit only once the transaction has ended, by its COMMIT or a ROLLBACK that succeeded; otherwise it
   closes the physical connection (`PhysicalConnections`), so the server rolls back what's open and the pool never
   hands out a connection left with autocommit off.

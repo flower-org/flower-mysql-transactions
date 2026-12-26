@@ -12,6 +12,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.annotation.Nullable;
@@ -28,6 +29,18 @@ public final class GuardedTransactions {
 
   /** {@code ER_SP_DOES_NOT_EXIST}: the savepoint doesn't exist, as after the transaction rolled back. */
   public static final int ER_SP_DOES_NOT_EXIST = 1305;
+
+  /** Undoes everything since the guard, if it's still there: whether it is tells if the transaction is. */
+  private static final String CHECK = "ROLLBACK TO SAVEPOINT " + GUARD;
+
+  /** {@code ER_CHECKREAD}: MariaDB's snapshot conflict. */
+  private static final int ER_CHECKREAD = 1020;
+  /** {@code ER_LOCK_WAIT_TIMEOUT}: with {@code innodb_rollback_on_timeout}, it rolls the transaction back. */
+  private static final int ER_LOCK_WAIT_TIMEOUT = 1205;
+  /** {@code ER_LOCK_TABLE_FULL}: it rolls the transaction back. */
+  private static final int ER_LOCK_TABLE_FULL = 1206;
+  /** {@code ER_LOCK_DEADLOCK}: a deadlock, or on Galera a certification conflict. */
+  private static final int ER_LOCK_DEADLOCK = 1213;
 
   /** How often an observer's failures are logged, at most. */
   private static final long OBSERVER_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
@@ -56,6 +69,17 @@ public final class GuardedTransactions {
    *       never with work outstanding, which restoring it would commit. A connection that can't be cleaned up so is
    *       discarded, never given back to the pool.
    * </ul>
+   *
+   * <p>A hidden rollback can also make {@code body} itself fail, with an error that isn't the cause: e.g. a foreign
+   * key's, as rows it deleted are back. So if it fails with a database error, whether the savepoint is still there is
+   * checked first: if it's gone, the transaction fails with {@link HiddenRollbackException}, that error suppressed in
+   * it; if the check reports a conflict (error 1213 or 1020), with that; otherwise with the body's own failure. Not
+   * checked: errors that say themselves that the transaction may have rolled back (1213, 1020, 1205 and 1206), and
+   * failures other than the database's, such as a refusal, which cost nothing extra. For a refusal that depends on
+   * the transaction still being there, see {@link #failAfterCheck}.
+   *
+   * <p>A savepoint that's gone proves that the transaction is, not why: {@code body} must not commit, roll back, run
+   * statements that commit implicitly, change autocommit, or touch the guard's savepoint.
    */
   public static <T> Future<T> run(Pool pool, Function<SqlConnection, Future<T>> body) {
     return run(pool, "", TransactionObserver.NONE, body);
@@ -89,6 +113,39 @@ public final class GuardedTransactions {
       Function<SqlConnection, Future<T>> body,
       Function<SqlConnection, Future<Void>> discard) {
     return run(pool, operation, observer, body, discard, SqlConnection::close);
+  }
+
+  /**
+   * For a body to return when it must fail, but why is still to be read from the database: e.g. an update that matched
+   * no row. {@link #run} first checks that the transaction wasn't rolled back unreported, as then the update may have
+   * matched none for that reason alone, and what's read next would be in another transaction. If it was, the
+   * transaction fails with {@link HiddenRollbackException}, and {@code diagnosis} isn't run.
+   *
+   * <p>Otherwise {@code diagnosis} reads the reason, and the transaction fails with it. By then everything the body
+   * did is undone, and nothing can commit any more, whatever {@code diagnosis} returns: it runs after the body has
+   * ended, and only its exception counts. It may read a snapshot older than what refused the update, so it must allow
+   * for finding no reason. Its own failure, or the check's, fails the transaction instead.
+   *
+   * <p>{@code diagnosis} is bound by the body's rules (see {@link #run(Pool, Function)}): it must not commit, roll back,
+   * run statements that commit implicitly, or change autocommit. It should only read.
+   *
+   * @param diagnosis completes with why the transaction fails, on the transaction's connection
+   * @return a failed future, for the body to return as it is
+   */
+  public static <T> Future<T> failAfterCheck(Function<SqlConnection, Future<Throwable>> diagnosis) {
+    return Future.failedFuture(new UndiagnosedException(diagnosis));
+  }
+
+  /** A body's failure whose reason {@link #run} is still to read: see {@link #failAfterCheck}. Never its caller's. */
+  private static final class UndiagnosedException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    private final transient Function<SqlConnection, Future<Throwable>> diagnosis;
+
+    UndiagnosedException(Function<SqlConnection, Future<Throwable>> diagnosis) {
+      super("The transaction must fail; why wasn't read, as it's not in GuardedTransactions.run", null, false, false);
+      this.diagnosis = Objects.requireNonNull(diagnosis, "diagnosis");
+    }
   }
 
   /**
@@ -234,22 +291,107 @@ public final class GuardedTransactions {
             tx ->
                 conn.query("SAVEPOINT " + GUARD)
                     .execute()
-                    .compose(
-                        ignored -> {
-                          attempt.bodyStarted();
-                          try {
-                            return body.apply(conn);
-                          } catch (RuntimeException e) {
-                            return Future.<T>failedFuture(e);
-                          }
-                        })
                     .transform(
-                        ran -> {
-                          attempt.bodyEnded();
-                          return ran.succeeded()
-                              ? releaseGuardAndCommit(conn, tx, ran.result(), attempt)
-                              : rollback(tx).transform(ignored -> Future.<T>failedFuture(ran.cause()));
+                        guarded -> {
+                          if (guarded.failed()) {
+                            // No guard: nothing to check
+                            attempt.bodyEnded();
+                            return rollback(tx).transform(ignored -> Future.<T>failedFuture(guarded.cause()));
+                          }
+                          attempt.bodyStarted();
+                          return call(() -> body.apply(conn))
+                              .transform(
+                                  ran -> {
+                                    attempt.bodyEnded();
+                                    return ran.succeeded()
+                                        ? releaseGuardAndCommit(conn, tx, ran.result(), attempt)
+                                        : failureOf(conn, ran.cause())
+                                            .compose(
+                                                failure ->
+                                                    rollback(tx)
+                                                        .transform(ignored -> Future.<T>failedFuture(failure)));
+                                  });
                         }));
+  }
+
+  /** The caller's future: failed if it throws, or returns none. */
+  private static <T> Future<T> call(Supplier<Future<T>> work) {
+    try {
+      return Objects.requireNonNull(work.get(), "returned no Future");
+    } catch (Throwable e) {
+      // Errors too, as Vert.x does: the transaction must still be rolled back
+      return Future.failedFuture(e);
+    }
+  }
+
+  /**
+   * What the transaction whose body failed with {@code failure} fails with: see {@link #run(Pool, Function)} and
+   * {@link #failAfterCheck}. Never fails itself. The transaction is rolled back next, whatever this finds.
+   */
+  private static Future<Throwable> failureOf(SqlConnection conn, Throwable failure) {
+    Throwable error = unwrap(failure);
+    if (error instanceof UndiagnosedException) {
+      Function<SqlConnection, Future<Throwable>> diagnosis = ((UndiagnosedException) error).diagnosis;
+      return check(conn)
+          .transform(
+              checked -> {
+                if (checked.failed()) {
+                  Throwable found = unwrap(checked.cause());
+                  return Future.succeededFuture(isSavepointGone(found) ? new HiddenRollbackException(found) : found);
+                }
+                return call(() -> diagnosis.apply(conn))
+                    .transform(
+                        read ->
+                            Future.succeededFuture(
+                                read.failed()
+                                    ? read.cause()
+                                    : read.result() != null
+                                        ? read.result()
+                                        : new IllegalStateException("The transaction must fail; no reason was given")));
+              });
+    }
+    if (!(error instanceof MySQLException) || saysItRolledBack(error)) {
+      return Future.succeededFuture(failure);
+    }
+    return check(conn)
+        .transform(
+            checked -> {
+              if (checked.succeeded()) {
+                return Future.succeededFuture(failure);
+              }
+              Throwable found = unwrap(checked.cause());
+              if (isSavepointGone(found)) {
+                HiddenRollbackException hidden = new HiddenRollbackException(found);
+                hidden.addSuppressed(error);
+                return Future.succeededFuture(hidden);
+              }
+              if (isConflict(found)) {
+                // A MySQLException keeps no suppressed ones: logged, or it would be lost
+                log(Level.INFO, "A transaction failed with this error, then with a conflict, reported instead", error);
+                return Future.succeededFuture(found);
+              }
+              return Future.succeededFuture(failure);
+            });
+  }
+
+  /** Whether the transaction is still there: fails with error 1305 if its guard isn't. Undoes the body's writes. */
+  private static Future<Void> check(SqlConnection conn) {
+    return call(() -> conn.query(CHECK).execute().mapEmpty());
+  }
+
+  private static boolean isConflict(Throwable error) {
+    return error instanceof MySQLException
+        && (((MySQLException) error).getErrorCode() == ER_LOCK_DEADLOCK
+            || ((MySQLException) error).getErrorCode() == ER_CHECKREAD);
+  }
+
+  /** Whether {@code error} itself says that the transaction rolled back, or may have: nothing hidden to look for. */
+  private static boolean saysItRolledBack(Throwable error) {
+    if (isConflict(error)) {
+      return true;
+    }
+    int code = ((MySQLException) error).getErrorCode();
+    return code == ER_LOCK_WAIT_TIMEOUT || code == ER_LOCK_TABLE_FULL;
   }
 
   /** Releases the guard, then at once commits: nothing in between, the observer included. */
