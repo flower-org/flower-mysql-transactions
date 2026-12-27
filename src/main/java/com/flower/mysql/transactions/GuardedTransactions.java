@@ -1,10 +1,10 @@
 package com.flower.mysql.transactions;
 
+import io.vertx.core.AsyncResult;
 import io.vertx.core.Future;
 import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.SqlConnection;
-import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.TransactionRollbackException;
 import java.time.Duration;
 import java.util.Objects;
@@ -26,6 +26,24 @@ public final class GuardedTransactions {
 
   /** The guard's savepoint: set first in each transaction, released right before its COMMIT. */
   public static final String GUARD = "flower_tx_guard";
+
+  /**
+   * The guard's opening, one query of three statements (FIX-11): autocommit off, the transaction begun, the guard
+   * set. Whichever fails, the rest never runs, and nothing of the body has.
+   */
+  static final String PROLOGUE = "SET autocommit = 0; BEGIN; SAVEPOINT " + GUARD;
+
+  /**
+   * The guard's release and the COMMIT, one query: nothing in between. If the release fails, the COMMIT never runs;
+   * an error from either means nothing committed.
+   */
+  static final String EPILOGUE = "RELEASE SAVEPOINT " + GUARD + "; COMMIT";
+
+  /** Restores autocommit, after a COMMIT. */
+  static final String RESTORE = "SET autocommit = 1";
+
+  /** Rolls back, then restores autocommit: only if the ROLLBACK succeeded, as a failed statement ends the query. */
+  static final String CLEANUP = "ROLLBACK; " + RESTORE;
 
   /** {@code ER_SP_DOES_NOT_EXIST}: the savepoint doesn't exist, as after the transaction rolled back. */
   public static final int ER_SP_DOES_NOT_EXIST = 1305;
@@ -69,6 +87,17 @@ public final class GuardedTransactions {
    *       never with work outstanding, which restoring it would commit. A connection that can't be cleaned up so is
    *       discarded, never given back to the pool.
    * </ul>
+   *
+   * <p>The statements go as few queries, several statements each (FIX-11): {@link #PROLOGUE} before the body, {@link
+   * #EPILOGUE} after it, then {@link #RESTORE}; {@link #CLEANUP} in their place if the transaction fails. A failed
+   * statement ends its query, so what follows it never runs. The connection must allow several statements a query,
+   * as Vert.x's does unless {@code CLIENT_MULTI_STATEMENTS} is turned off: otherwise every transaction fails, its
+   * body never run, and its connection is discarded. A {@link #EPILOGUE} without a reply, e.g. its connection lost,
+   * is {@link CommitOutcomeUnknownException}, even if the release's reply came: the COMMIT may have run.
+   *
+   * <p>{@code body} gets a connection of the guard's (see {@link #inTransaction}): once {@code body} has ended,
+   * whatever it executes on it is refused, and what it was still executing is waited for. Closing it is refused, and
+   * fails the transaction.
    *
    * <p>A hidden rollback can also make {@code body} itself fail, with an error that isn't the cause: e.g. a foreign
    * key's, as rows it deleted are back. So if it fails with a database error, whether the savepoint is still there is
@@ -149,6 +178,18 @@ public final class GuardedTransactions {
   }
 
   /**
+   * Whether {@code connection} is in a transaction: a guarded transaction's, while its body runs, or one begun through
+   * Vert.x, e.g. {@link SqlConnection#begin()} or {@link Pool#withTransaction}. Not just a session with autocommit
+   * off: such a connection isn't in a transaction anyone will end.
+   */
+  public static boolean inTransaction(SqlConnection connection) {
+    if (connection instanceof GuardedConnection) {
+      return ((GuardedConnection) connection).isOpen();
+    }
+    return connection.transaction() != null;
+  }
+
+  /**
    * The full form, for tests: {@code giveBack} gives a cleaned-up connection back to the pool in place of {@link
    * SqlConnection#close}, e.g. one that fails.
    */
@@ -179,11 +220,12 @@ public final class GuardedTransactions {
   }
 
   /**
-   * Runs the guarded transaction, then cleans the session up, and gives the connection back to the pool only if
-   * it's clean: the transaction ended, by its COMMIT or a ROLLBACK that succeeded, and autocommit restored.
-   * Otherwise the connection is discarded: the server rolls back what's open. Restoring autocommit with work
-   * outstanding would commit it, so it's never tried after a ROLLBACK that didn't succeed. The transaction's outcome
-   * is kept either way: an acknowledged COMMIT stays a success.
+   * Runs the guarded transaction: {@link #PROLOGUE}, the body on a {@link GuardedConnection}, then {@link #EPILOGUE}
+   * and {@link #RESTORE}, or {@link #CLEANUP}. Then gives the connection back to the pool only if it's clean: the
+   * transaction ended, by its COMMIT or a ROLLBACK that succeeded, and autocommit restored. Otherwise the connection
+   * is discarded: the server rolls back what's open. Autocommit is never restored after a ROLLBACK that didn't
+   * succeed, which would commit what's outstanding. The transaction's outcome is kept either way: an acknowledged
+   * COMMIT stays a success.
    */
   private static <T> Future<T> guarded(
       SqlConnection conn,
@@ -191,26 +233,100 @@ public final class GuardedTransactions {
       Function<SqlConnection, Future<Void>> discard,
       Function<SqlConnection, Future<Void>> giveBack,
       Attempt attempt) {
-    return conn.query("SET autocommit = 0")
-        .execute()
-        .compose(ignored -> inTransaction(conn, body, attempt))
+    return send(conn, PROLOGUE)
+        .transform(
+            begun -> {
+              if (begun.failed()) {
+                // The body never ran: nothing to check
+                return Future.<T>failedFuture(begun.cause());
+              }
+              attempt.bodyStarted();
+              GuardedConnection guarded = new GuardedConnection(conn);
+              return call(() -> body.apply(guarded))
+                  .transform(
+                      ran ->
+                          guarded
+                              .end()
+                              .transform(
+                                  drained -> {
+                                    attempt.bodyEnded();
+                                    if (ran.succeeded() && guarded.closeAttempted()) {
+                                      return Future.<T>failedFuture(
+                                          new IllegalStateException(
+                                              "The body closed its connection: the transaction is rolled back"));
+                                    }
+                                    return ran.succeeded()
+                                        ? releaseGuardAndCommit(conn, ran.result(), attempt)
+                                        : failureOf(conn, ran.cause())
+                                            .compose(failure -> Future.<T>failedFuture(failure));
+                                  }));
+            })
         .transform(
             done -> {
               attempt.ended(done.cause());
-              return (done.succeeded() ? Future.<Void>succeededFuture() : confirmedRollback(conn))
-                  .compose(ignored -> conn.query("SET autocommit = 1").execute())
-                  .transform(
-                      cleaned ->
-                          (cleaned.succeeded()
-                                  ? giveBack(conn, giveBack)
-                                  : discard(conn, discard, cleaned.cause()))
-                              .transform(
-                                  disposal -> {
-                                    attempt.disposed(cleaned.cause(), disposal.result());
-                                    return done.succeeded()
-                                        ? Future.succeededFuture(done.result())
-                                        : Future.<T>failedFuture(done.cause());
-                                  }));
+              return dispose(conn, done, done.succeeded() ? send(conn, RESTORE) : cleanUp(conn), discard, giveBack, attempt);
+            });
+  }
+
+  /**
+   * Once the session is {@code cleaned} up, gives the connection back, or discards it if that failed, and tells the
+   * observer; then completes with the transaction's outcome, {@code done}, whatever became of the connection.
+   */
+  private static <T> Future<T> dispose(
+      SqlConnection conn,
+      AsyncResult<T> done,
+      Future<Void> cleaned,
+      Function<SqlConnection, Future<Void>> discard,
+      Function<SqlConnection, Future<Void>> giveBack,
+      Attempt attempt) {
+    return cleaned.transform(
+        result ->
+            (result.succeeded() ? giveBack(conn, giveBack) : discard(conn, discard, result.cause()))
+                .transform(
+                    disposal -> {
+                      attempt.disposed(result.cause(), disposal.result());
+                      return done.succeeded()
+                          ? Future.succeededFuture(done.result())
+                          : Future.<T>failedFuture(done.cause());
+                    }));
+  }
+
+  /**
+   * Sends {@link #CLEANUP}, and once more if the server refused it. A conflict still to be reported, e.g. on Galera
+   * one that rolled the transaction back while the body was failing, fails the next statement: the ROLLBACK, so
+   * autocommit isn't restored, though the session is rolled back and fine. Sent again, it succeeds. The guard before
+   * FIX-11 did the same with its two ROLLBACKs, the driver's, whose failure it ignored, and its own. Any other failure,
+   * or a second refusal, and the connection is discarded.
+   */
+  private static Future<Void> cleanUp(SqlConnection conn) {
+    return send(conn, CLEANUP)
+        .recover(refused -> refused instanceof MySQLException ? send(conn, CLEANUP) : Future.failedFuture(refused));
+  }
+
+  /** Sends {@code sql} as a query, one or several statements; fails if any does, or if it can't be sent. */
+  private static Future<Void> send(SqlConnection conn, String sql) {
+    return call(() -> conn.query(sql).execute().mapEmpty());
+  }
+
+  /**
+   * Sends {@link #EPILOGUE}. A database error is the release's or the COMMIT's: either way nothing committed, and
+   * the release's 1305 is a hidden rollback. Anything else, e.g. a lost connection, leaves the outcome unknown: the
+   * COMMIT went with the release, and may have run.
+   */
+  private static <T> Future<T> releaseGuardAndCommit(SqlConnection conn, T value, Attempt attempt) {
+    return send(conn, EPILOGUE)
+        .transform(
+            sent -> {
+              attempt.commitEnded();
+              if (sent.succeeded()) {
+                return Future.succeededFuture(value);
+              }
+              Throwable error = unwrap(sent.cause());
+              if (isSavepointGone(error)) {
+                return Future.failedFuture(new HiddenRollbackException(error));
+              }
+              return Future.failedFuture(
+                  error instanceof MySQLException ? error : new CommitOutcomeUnknownException(error));
             });
   }
 
@@ -240,15 +356,6 @@ public final class GuardedTransactions {
                 done.succeeded()
                     ? Disposal.RETURNED
                     : new Disposal(TransactionEvent.ConnectionDisposition.RETURN_FAILED, done.cause())));
-  }
-
-  /** A ROLLBACK, whatever the session's state: none, the guarded one, or one begun after a hidden rollback. */
-  private static Future<Void> confirmedRollback(SqlConnection conn) {
-    try {
-      return conn.query("ROLLBACK").execute().mapEmpty();
-    } catch (RuntimeException e) {
-      return Future.failedFuture(e);
-    }
   }
 
   /**
@@ -284,36 +391,6 @@ public final class GuardedTransactions {
         });
   }
 
-  private static <T> Future<T> inTransaction(
-      SqlConnection conn, Function<SqlConnection, Future<T>> body, Attempt attempt) {
-    return conn.begin()
-        .compose(
-            tx ->
-                conn.query("SAVEPOINT " + GUARD)
-                    .execute()
-                    .transform(
-                        guarded -> {
-                          if (guarded.failed()) {
-                            // No guard: nothing to check
-                            attempt.bodyEnded();
-                            return rollback(tx).transform(ignored -> Future.<T>failedFuture(guarded.cause()));
-                          }
-                          attempt.bodyStarted();
-                          return call(() -> body.apply(conn))
-                              .transform(
-                                  ran -> {
-                                    attempt.bodyEnded();
-                                    return ran.succeeded()
-                                        ? releaseGuardAndCommit(conn, tx, ran.result(), attempt)
-                                        : failureOf(conn, ran.cause())
-                                            .compose(
-                                                failure ->
-                                                    rollback(tx)
-                                                        .transform(ignored -> Future.<T>failedFuture(failure)));
-                                  });
-                        }));
-  }
-
   /** The caller's future: failed if it throws, or returns none. */
   private static <T> Future<T> call(Supplier<Future<T>> work) {
     try {
@@ -339,15 +416,23 @@ public final class GuardedTransactions {
                   Throwable found = unwrap(checked.cause());
                   return Future.succeededFuture(isSavepointGone(found) ? new HiddenRollbackException(found) : found);
                 }
-                return call(() -> diagnosis.apply(conn))
+                // On a guarded connection of its own, over the body's, ended after it as the body's was. The body's
+                // stays ended: a query it kept can't run now
+                GuardedConnection diagnosing = new GuardedConnection(conn);
+                return call(() -> diagnosis.apply(diagnosing))
                     .transform(
                         read ->
-                            Future.succeededFuture(
-                                read.failed()
-                                    ? read.cause()
-                                    : read.result() != null
-                                        ? read.result()
-                                        : new IllegalStateException("The transaction must fail; no reason was given")));
+                            diagnosing
+                                .end()
+                                .transform(
+                                    ended ->
+                                        Future.succeededFuture(
+                                            read.failed()
+                                                ? read.cause()
+                                                : read.result() != null
+                                                    ? read.result()
+                                                    : new IllegalStateException(
+                                                        "The transaction must fail; no reason was given"))));
               });
     }
     if (!(error instanceof MySQLException) || saysItRolledBack(error)) {
@@ -394,46 +479,9 @@ public final class GuardedTransactions {
     return code == ER_LOCK_WAIT_TIMEOUT || code == ER_LOCK_TABLE_FULL;
   }
 
-  /** Releases the guard, then at once commits: nothing in between, the observer included. */
-  private static <T> Future<T> releaseGuardAndCommit(SqlConnection conn, Transaction tx, T value, Attempt attempt) {
-    return conn.query("RELEASE SAVEPOINT " + GUARD)
-        .execute()
-        .transform(
-            released -> {
-              if (released.succeeded()) {
-                return commit(tx, value).andThen(committed -> attempt.commitEnded());
-              }
-              attempt.commitEnded();
-              Throwable error = unwrap(released.cause());
-              Throwable failure = isSavepointGone(error) ? new HiddenRollbackException(error) : error;
-              return rollback(tx).transform(ignored -> Future.<T>failedFuture(failure));
-            });
-  }
-
   private static boolean isSavepointGone(Throwable error) {
     return error instanceof MySQLException && ((MySQLException) error).getErrorCode() == ER_SP_DOES_NOT_EXIST;
   }
-
-  private static <T> Future<T> commit(Transaction tx, T value) {
-    return tx.commit()
-        .transform(
-            committed -> {
-              if (committed.succeeded()) {
-                return Future.succeededFuture(value);
-              }
-              Throwable error = unwrap(committed.cause());
-              return Future.failedFuture(isKnownRollback(error) ? error : new CommitOutcomeUnknownException(error));
-            });
-  }
-
-  private static Future<Void> rollback(Transaction tx) {
-    try {
-      return tx.rollback().recover(ignored -> Future.succeededFuture());
-    } catch (RuntimeException e) {
-      return Future.succeededFuture();
-    }
-  }
-
 
   /**
    * Whether a failed COMMIT is known not to have committed: the server answered it with an error (e.g. a Galera

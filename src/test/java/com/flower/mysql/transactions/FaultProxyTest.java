@@ -379,6 +379,116 @@ public class FaultProxyTest {
     assertArrayEquals(new String[] {"Q:SELECT 'é'"}, server.commands.toArray(new String[0]));
   }
 
+  // ---------------- FIX-11: several statements a query ----------------
+
+  /** The guard's packed queries: each statement tracked and logged on its own. */
+  @Test
+  void eachStatementOfAQueryIsLoggedOnItsOwn() throws Exception {
+    try (Client client = new Client(proxy.port())) {
+      client.queryAll("SET autocommit = 0; BEGIN; SAVEPOINT g", 3);
+      client.query("UPDATE t SET marker = 1");
+      client.queryAll("RELEASE SAVEPOINT g; COMMIT", 2);
+    }
+    assertEquals(
+        List.of(
+            "Q:SET autocommit = 0", "Q:BEGIN", "Q:SAVEPOINT g", "Q:UPDATE t SET marker = 1",
+            "Q:RELEASE SAVEPOINT g", "Q:COMMIT"),
+        server.commands);
+    assertEquals(server.commands, proxy.forwardedFrom("SET autocommit = 0"));
+  }
+
+  /** The release's reply reaches the client; the COMMIT's, after it, is lost: committed, the client can't tell. */
+  @Test
+  void aLostCommitReplyAfterTheReleasesPassesTheReleases() throws Exception {
+    CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.LOSE_COMMIT_REPLY, "marker");
+    try (Client client = new Client(proxy.port())) {
+      client.queryAll("SET autocommit = 0; BEGIN; SAVEPOINT g", 3);
+      client.query("UPDATE t SET marker = 1");
+      client.send(3, "RELEASE SAVEPOINT g; COMMIT");
+      byte[] released = client.reply();
+      assertEquals(0, released[0]);
+      assertTrue((released[3] & 0x08) != 0, "more results follow");
+      assertThrows(EOFException.class, client::reply);
+    }
+    applied.get(5, TimeUnit.SECONDS);
+    assertEquals(List.of("Q:RELEASE SAVEPOINT g", "Q:COMMIT"), server.commands.subList(4, 6));
+  }
+
+  /** The whole query, release and COMMIT, never reaches the server. */
+  @Test
+  void aDroppedCommitDropsItsWholeQuery() throws Exception {
+    CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.DROP_COMMIT, "marker");
+    try (Client client = new Client(proxy.port())) {
+      client.queryAll("SET autocommit = 0; BEGIN; SAVEPOINT g", 3);
+      client.query("UPDATE t SET marker = 1");
+      client.send(3, "RELEASE SAVEPOINT g; COMMIT");
+      assertThrows(EOFException.class, client::reply);
+    }
+    applied.get(5, TimeUnit.SECONDS);
+    assertFalse(server.commands.contains("Q:RELEASE SAVEPOINT g"), server.commands.toString());
+    assertFalse(server.commands.contains("Q:COMMIT"), server.commands.toString());
+  }
+
+  /**
+   * The release reaches the server, and its reply the client, saying more follow; then the connection is cut, the
+   * COMMIT never sent.
+   */
+  @Test
+  void aCutBeforeTheCommitPassesTheReleaseOnly() throws Exception {
+    CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.CUT_BEFORE_COMMIT, "marker");
+    try (Client client = new Client(proxy.port())) {
+      client.queryAll("SET autocommit = 0; BEGIN; SAVEPOINT g", 3);
+      client.query("UPDATE t SET marker = 1");
+      client.send(3, "RELEASE SAVEPOINT g; COMMIT");
+      byte[] released = client.reply();
+      assertEquals(0, released[0]);
+      assertTrue((released[3] & 0x08) != 0, "more results follow, as far as the client knows");
+      assertThrows(EOFException.class, client::reply);
+    }
+    applied.get(5, TimeUnit.SECONDS);
+    assertTrue(server.commands.contains("Q:RELEASE SAVEPOINT g"), server.commands.toString());
+    assertFalse(server.commands.contains("Q:COMMIT"), server.commands.toString());
+  }
+
+  /** A COMMIT alone is cut as a dropped one is. */
+  @Test
+  void aCutBeforeACommitAloneDropsIt() throws Exception {
+    CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.CUT_BEFORE_COMMIT, "marker");
+    try (Client client = new Client(proxy.port())) {
+      client.query("BEGIN");
+      client.query("UPDATE t SET marker = 1");
+      client.send(3, "COMMIT");
+      assertThrows(EOFException.class, client::reply);
+    }
+    applied.get(5, TimeUnit.SECONDS);
+    assertEquals(List.of("Q:BEGIN", "Q:UPDATE t SET marker = 1"), server.commands);
+  }
+
+  @Test
+  void aSilentRollbackReplacesTheCommitInItsQuery() throws Exception {
+    CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.SILENT_ROLLBACK, "marker");
+    try (Client client = new Client(proxy.port())) {
+      client.queryAll("SET autocommit = 0; BEGIN; SAVEPOINT g", 3);
+      client.query("UPDATE t SET marker = 1");
+      client.queryAll("RELEASE SAVEPOINT g; COMMIT", 2);
+    }
+    applied.get(5, TimeUnit.SECONDS);
+    assertEquals(List.of("Q:RELEASE SAVEPOINT g", "Q:ROLLBACK"), server.commands.subList(4, 6));
+  }
+
+  /** A rejected statement ends its query: what follows it isn't forwarded, as the server wouldn't run it. */
+  @Test
+  void aRejectedStatementEndsItsQuery() throws Exception {
+    proxy.reject("ROLLBACK");
+    try (Client client = new Client(proxy.port())) {
+      client.query("BEGIN");
+      client.send(3, "ROLLBACK; SET autocommit = 1");
+      client.reply();
+    }
+    assertEquals(List.of("Q:BEGIN", "Q:" + FaultProxy.REJECTS + "ROLLBACK"), server.commands);
+    assertFalse(proxy.forwarded().toString().contains("SET autocommit = 1"), proxy.forwarded().toString());
+  }
+
   /** A client sending command packets, and reading single-packet replies. */
   private static final class Client implements AutoCloseable {
     final Socket socket;
@@ -395,6 +505,14 @@ public class FaultProxyTest {
       send(3, sql);
       byte[] ok = reply();
       assertEquals(0, ok[0], sql);
+    }
+
+    /** A query of {@code count} statements, each answered OK. */
+    void queryAll(String sql, int count) throws IOException {
+      send(3, sql);
+      for (int i = 0; i < count; i++) {
+        assertEquals(0, reply()[0], sql);
+      }
     }
 
     void send(int command, String text) throws IOException {
@@ -466,9 +584,18 @@ public class FaultProxyTest {
             commands.add("E:" + payload[1]);
             write(out, 1, ok());
           } else {
+            // Each statement of a query in turn, until one fails, every OK but the last saying more follow
             String sql = new String(payload, 1, payload.length - 1, StandardCharsets.UTF_8);
-            commands.add("Q:" + sql);
-            write(out, 1, refuseCommits && sql.equals("COMMIT") ? deadlock() : ok());
+            List<String> statements = FaultProxy.statements(sql);
+            for (int i = 0; i < statements.size(); i++) {
+              String statement = statements.get(i);
+              commands.add("Q:" + statement);
+              if (refuseCommits && statement.equals("COMMIT")) {
+                write(out, i + 1, deadlock());
+                break;
+              }
+              write(out, i + 1, i < statements.size() - 1 ? okWithMore() : ok());
+            }
           }
         }
       } catch (IOException e) {
@@ -478,6 +605,11 @@ public class FaultProxyTest {
 
     private static byte[] ok() {
       return new byte[] {0, 0, 0, 2, 0, 0, 0};
+    }
+
+    /** An OK with {@code SERVER_MORE_RESULTS_EXISTS}: not a query's last result. */
+    private static byte[] okWithMore() {
+      return new byte[] {0, 0, 0, 0x0A, 0, 0, 0};
     }
 
     /** ERR 1213, SQL state 40001. */

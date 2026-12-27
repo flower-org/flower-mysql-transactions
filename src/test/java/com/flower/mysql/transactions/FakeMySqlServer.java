@@ -42,12 +42,35 @@ final class FakeMySqlServer {
   }
 
   static void ok(NetSocket socket, int sequence) {
-    send(socket, sequence, Buffer.buffer().appendBytes(new byte[] {0, 0, 0, 2, 0, 0, 0}));
+    ok(socket, sequence, false);
+  }
+
+  /**
+   * An OK; with {@code more}, one of a query of several statements that isn't its last result: {@code
+   * SERVER_MORE_RESULTS_EXISTS} set.
+   */
+  static void ok(NetSocket socket, int sequence, boolean more) {
+    send(socket, sequence, Buffer.buffer().appendBytes(new byte[] {0, 0, 0, (byte) (more ? 0x0A : 0x02), 0, 0, 0}));
   }
 
   static void error(NetSocket socket, int code, String message) {
+    error(socket, 1, code, message);
+  }
+
+  static void error(NetSocket socket, int sequence, int code, String message) {
     Buffer error = Buffer.buffer().appendByte((byte) 0xFF).appendUnsignedShortLE(code);
-    send(socket, 1, error.appendString("#HY000" + message));
+    send(socket, sequence, error.appendString("#HY000" + message));
+  }
+
+  /** A query's statements, as the guard packs them: separated by semicolons. */
+  static java.util.List<String> statements(String sql) {
+    java.util.List<String> statements = new java.util.ArrayList<>();
+    for (String statement : sql.split(";")) {
+      if (!statement.isBlank()) {
+        statements.add(statement.strip());
+      }
+    }
+    return statements;
   }
 
   static void send(NetSocket socket, int sequence, Buffer payload) {

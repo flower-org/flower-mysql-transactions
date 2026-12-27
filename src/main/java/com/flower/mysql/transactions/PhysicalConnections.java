@@ -35,13 +35,18 @@ public final class PhysicalConnections {
   private PhysicalConnections() {}
 
   /**
-   * Starts closing {@code connection}'s physical connection; its {@code closeHandler} runs once it's closed. The
+   * Starts closing {@code connection}'s physical connection, also a guarded transaction's body's; its {@code
+   * closeHandler} runs once it's closed. The
    * future completes then too, or fails if it couldn't be closed.
    *
    * @throws IllegalStateException if {@code connection} isn't a pooled connection over a physical one, as in Vert.x
    *     5.2.5; nothing was closed
    */
   public static Future<Void> close(SqlConnection connection) {
+    if (connection instanceof GuardedConnection) {
+      // A guarded transaction's body's: the connection underneath
+      connection = ((GuardedConnection) connection).connection();
+    }
     if (!(connection instanceof SqlConnectionInternal)) {
       throw unsupported("connection", connection);
     }

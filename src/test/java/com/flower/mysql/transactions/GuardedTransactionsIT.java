@@ -16,6 +16,7 @@ import io.vertx.core.Vertx;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.mysqlclient.MySQLConnection;
 import io.vertx.mysqlclient.MySQLException;
+import io.vertx.mysqlclient.MySQLSetOption;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.PreparedStatement;
@@ -23,6 +24,7 @@ import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.Tuple;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -49,9 +51,11 @@ import org.junit.jupiter.api.Timeout;
  *
  * <p>On Galera, a commit on one member rolls back a conflicting transaction open on another member, and that
  * member reports it to the client's next command, with error 1213. Reported to the COMMIT, it fails it. But
- * reported to a prepared statement's close, which has no reply, it's lost: the session is left outside any
- * transaction, the client's later statements each commit on their own, and its COMMIT succeeds, with nothing to
- * commit. Vert.x closes each prepared statement it doesn't cache right after running it. With its cache on, it closes
+ * reported to a prepared statement's close, which has no reply, it depends on the member. PXC (8.4) loses it: the
+ * session is left outside any transaction, the client's later statements each commit on their own, and its COMMIT
+ * succeeds, with nothing to commit. MariaDB Galera (11.4) keeps it for the next command that has a reply, which fails
+ * with it: nothing is hidden there. The tests of a swallowed conflict check whichever the member does ({@link
+ * #swallowsConflicts}), and that nothing of the loser's commits either way. Vert.x closes each prepared statement it doesn't cache right after running it. With its cache on, it closes
  * one only to make room for another, but that may be in a transaction too: the guard is needed either way.
  *
  * <p>The statements closed on purpose here are prepared with {@link SqlConnection#prepare}, which never uses the cache,
@@ -146,10 +150,14 @@ public class GuardedTransactionsIT {
     assertEquals(1, value(member2), "the winner's");
   }
 
-  /** The conflict reported to the statement's close is lost: the COMMIT succeeds, and nothing of it committed. */
+  /**
+   * The conflict reported to the statement's close: on PXC it's lost, and the COMMIT succeeds, with nothing of it
+   * committed. On MariaDB Galera, the COMMIT fails with it.
+   */
   @Test
   void onGaleraAConflictSwallowedByAStatementCloseLetsTheCommitSucceed() throws Exception {
     MySQLConnectOptions member2 = member2();
+    boolean swallows = swallowsConflicts(member2);
     SqlConnection loser = connect(member2);
     try {
       awaitSeen(member2, 0, 0);
@@ -159,20 +167,26 @@ public class GuardedTransactionsIT {
 
       conflictingCommitOnMember1(member2);
       await(update.close());
-      await(tx.commit());
+      if (swallows) {
+        await(tx.commit());
+      } else {
+        assertConflict(assertThrows(ExecutionException.class, () -> await(tx.commit())));
+      }
     } finally {
       await(loser.close());
     }
-    assertEquals(1, value(member2), "the winner's: the loser's update didn't commit, though its COMMIT succeeded");
+    assertEquals(1, value(member2), "the winner's: the loser's update didn't commit, whatever its COMMIT said");
   }
 
   /**
-   * After the conflict is swallowed, the transaction's next statement runs on its own, and commits at once: before
-   * the COMMIT, which then succeeds. The transaction committed in part.
+   * After the conflict is swallowed, on PXC, the transaction's next statement runs on its own, and commits at once:
+   * before the COMMIT, which then succeeds. The transaction committed in part. On MariaDB Galera, that statement
+   * fails with the conflict, and nothing of the loser's commits.
    */
   @Test
   void onGaleraAfterASwallowedConflictLaterStatementsCommitOnTheirOwn() throws Exception {
     MySQLConnectOptions member2 = member2();
+    boolean swallows = swallowsConflicts(member2);
     SqlConnection loser = connect(member2);
     try {
       awaitSeen(member2, 0, 0);
@@ -182,14 +196,22 @@ public class GuardedTransactionsIT {
 
       conflictingCommitOnMember1(member2);
       await(update.close());
-      await(loser.preparedQuery("INSERT INTO " + INSERTED + " VALUES (?)").execute(Tuple.of(1)));
-      assertEquals(1, inserted(member2), "committed already, before the COMMIT");
-      await(tx.commit());
+      Future<?> insert = loser.preparedQuery("INSERT INTO " + INSERTED + " VALUES (?)").execute(Tuple.of(1));
+      if (swallows) {
+        await(insert);
+        assertEquals(1, inserted(member2), "committed already, before the COMMIT");
+        await(tx.commit());
+      } else {
+        assertConflict(assertThrows(ExecutionException.class, () -> await(insert)));
+      }
     } finally {
       await(loser.close());
     }
     assertEquals(1, value(member2), "the winner's");
-    assertEquals(1, inserted(member2), "the loser's insert, committed without its update");
+    assertEquals(
+        swallows ? 1 : 0,
+        inserted(member2),
+        swallows ? "the loser's insert, committed without its update" : "nothing of the loser's");
   }
 
   // ---------------- The proxy's faults, on any database ----------------
@@ -318,7 +340,9 @@ public class GuardedTransactionsIT {
       List<String> commands = guardsCommands(proxy);
       int release = commands.indexOf(GUARD_RELEASE);
       assertTrue(commands.indexOf("E:" + INSERT) < release, "the insert ran before the release: " + commands);
-      List<String> after = commands.subList(release + 1, commands.size());
+      // The COMMIT went with the release, in its query, and never ran as the release failed
+      assertEquals("Q:COMMIT", commands.get(release + 1), commands.toString());
+      List<String> after = commands.subList(release + 2, commands.size());
       assertTrue(after.contains("Q:ROLLBACK"), "rolled back after the release: " + commands);
       assertFalse(after.contains("Q:COMMIT"), "never committed: " + commands);
       assertEquals(
@@ -330,11 +354,13 @@ public class GuardedTransactionsIT {
 
   /**
    * A real swallowed conflict, on Galera: the transaction's update on member 2 is rolled back by a commit on member
-   * 1, reported to its statement's close, then it inserts. The guard fails it, and commits nothing of it.
+   * 1, reported to its statement's close, then it inserts. The guard fails it, and commits nothing of it: a hidden
+   * rollback on PXC; on MariaDB Galera, the insert's own 1213, an ordinary rollback.
    */
   @Test
   void onGaleraTheGuardFailsATransactionWhoseConflictWasSwallowed() throws Exception {
     MySQLConnectOptions member2 = member2();
+    boolean swallows = swallowsConflicts(member2);
     awaitSeen(member2, 0, 0);
     Pool pool = onePool(member2);
     RecordingObserver observer = new RecordingObserver();
@@ -346,11 +372,15 @@ public class GuardedTransactionsIT {
                   await(
                       GuardedTransactions.run(
                           pool, OPERATION, observer, conn -> swallowedConflictThenInsert(conn, member2))));
-      assertInstanceOf(HiddenRollbackException.class, e.getCause(), String.valueOf(e.getCause()));
+      if (swallows) {
+        assertInstanceOf(HiddenRollbackException.class, e.getCause(), String.valueOf(e.getCause()));
+      } else {
+        assertConflict(e);
+      }
       assertAutocommit(pool);
       assertEvent(
           observer.single(),
-          TransactionEvent.Outcome.HIDDEN_ROLLBACK,
+          swallows ? TransactionEvent.Outcome.HIDDEN_ROLLBACK : TransactionEvent.Outcome.ROLLED_BACK,
           TransactionEvent.ConnectionDisposition.RETURNED);
     } finally {
       await(pool.close());
@@ -639,15 +669,17 @@ public class GuardedTransactionsIT {
 
   /**
    * A real conflict on Galera, swallowed by a statement's close, then a foreign key's error as its consequence:
-   * reported as a hidden rollback.
+   * reported as a hidden rollback, on PXC. On MariaDB Galera, the delete fails with the conflict instead, an
+   * ordinary rollback.
    */
   @Test
   void onGaleraAForeignKeyErrorAfterASwallowedConflictIsReportedAsTheRollback() throws Exception {
     MySQLConnectOptions member2 = member2();
+    boolean swallows = swallowsConflicts(member2);
     awaitSeen(member2, 0, 0);
     Pool pool = onePool(member2);
     try {
-      assertForeignKeySuppressed(
+      Throwable failure =
           failure(
               pool,
               conn ->
@@ -662,7 +694,12 @@ public class GuardedTransactionsIT {
                                   .compose(ignored -> update.close()))
                       .compose(ignored -> conn.preparedQuery(DELETE_PARENT).execute(Tuple.of(1)))
                       .mapEmpty(),
-              TransactionEvent.Outcome.HIDDEN_ROLLBACK));
+              swallows ? TransactionEvent.Outcome.HIDDEN_ROLLBACK : TransactionEvent.Outcome.ROLLED_BACK);
+      if (swallows) {
+        assertForeignKeySuppressed(failure);
+      } else {
+        assertCode(1213, failure);
+      }
       assertAutocommit(pool);
     } finally {
       await(pool.close());
@@ -688,6 +725,49 @@ public class GuardedTransactionsIT {
                         offEventLoop(() -> conflictingCommitOnMember1(member2))
                             .compose(ignored -> Future.failedFuture(duplicate)))
                 .mapEmpty());
+  }
+
+  /**
+   * A real conflict on Galera, still to be reported when the body fails without a database error: reported to the
+   * cleanup's ROLLBACK, if anywhere, which the guard sends again. The connection is given back, with autocommit, not
+   * discarded; nothing of the loser's commits. The benchmark's discards after a 1213 at cleanup, on PXC.
+   */
+  @Test
+  void onGaleraAConflictReportedToTheCleanupKeepsTheConnection() throws Exception {
+    MySQLConnectOptions member2 = member2();
+    awaitSeen(member2, 0, 0);
+    Pool pool = onePool(member2);
+    RecordingObserver observer = new RecordingObserver();
+    IllegalStateException refusal = new IllegalStateException("the body's own failure");
+    try {
+      long before = connectionId(pool);
+      ExecutionException e =
+          assertThrows(
+              ExecutionException.class,
+              () ->
+                  await(
+                      GuardedTransactions.run(
+                          pool,
+                          OPERATION,
+                          observer,
+                          conn ->
+                              conn.preparedQuery(UPDATE)
+                                  .execute(Tuple.of(2))
+                                  .compose(ignored -> offEventLoop(() -> conflictingCommitOnMember1(member2)))
+                                  .compose(ignored -> Future.<Void>failedFuture(refusal)))));
+      assertSame(refusal, e.getCause());
+      assertEvent(
+          observer.single(),
+          TransactionEvent.Outcome.ROLLED_BACK,
+          TransactionEvent.ConnectionDisposition.RETURNED);
+      // The same physical connection: autocommit alone would hold on a replacement too
+      assertEquals(before, connectionId(pool), "the connection was given back, not discarded");
+      assertAutocommit(pool);
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(1, value(member2), "the winner's");
+    assertEquals(0, inserted(member2), "nothing of the loser's committed");
   }
 
   /** As {@link #onGaleraAConflictStillToBeReportedIsFoundByTheCheck}, for a body whose reason is still to be read. */
@@ -950,6 +1030,233 @@ public class GuardedTransactionsIT {
       }
     }
     assertEquals(2, value(direct), "committed, though the caller can't know it");
+  }
+
+  // ---------------- FIX-11: the epilogue, the release and the COMMIT in one query ----------------
+
+  /**
+   * The epilogue dropped before it reaches the server, or cut after the release's acknowledgement, the COMMIT never
+   * run: unknown to the caller either way, and nothing committed.
+   */
+  @Test
+  void anEpilogueCutBeforeItsCommitRanIsUnknownAndCommitsNothing() throws Exception {
+    for (FaultProxy.Fault fault : List.of(FaultProxy.Fault.DROP_COMMIT, FaultProxy.Fault.CUT_BEFORE_COMMIT)) {
+      MySQLConnectOptions direct = member1();
+      try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+        CompletableFuture<Void> applied = proxy.arm(fault, "UPDATE " + ROW);
+        Pool pool = onePool(TestDatabases.proxied(direct, proxy));
+        RecordingObserver observer = new RecordingObserver();
+        try {
+          ExecutionException e =
+              assertThrows(
+                  ExecutionException.class,
+                  () ->
+                      await(
+                          GuardedTransactions.run(
+                              pool, OPERATION, observer, GuardedTransactionsIT::updateThenInsert)));
+          assertInstanceOf(
+              CommitOutcomeUnknownException.class, e.getCause(), fault + ": " + e.getCause());
+          applied.get(30, TimeUnit.SECONDS);
+          assertEvent(
+              observer.single(),
+              TransactionEvent.Outcome.OUTCOME_UNKNOWN,
+              TransactionEvent.ConnectionDisposition.DISCARDED);
+        } finally {
+          await(pool.close());
+        }
+        List<String> commands = guardsCommands(proxy);
+        assertEquals(
+            fault == FaultProxy.Fault.CUT_BEFORE_COMMIT, commands.contains(GUARD_RELEASE), fault + ": " + commands);
+        assertFalse(commands.contains("Q:COMMIT"), fault + ": " + commands);
+      }
+      assertEquals(0, value(direct), fault + ": nothing committed");
+      assertEquals(0, inserted(direct), fault + ": nothing committed");
+    }
+  }
+
+  /**
+   * On Galera, member 1 commits a conflicting update while the guarded transaction on member 2 is between its update
+   * and its epilogue. The conflict is reported to the epilogue, or swallowed and found by the release: a known
+   * failure either way, never a success or an unknown, and nothing of the loser's committed.
+   */
+  @Test
+  void onGaleraAConflictReportedToTheEpilogueIsAKnownFailure() throws Exception {
+    MySQLConnectOptions member2 = member2();
+    awaitSeen(member2, 0, 0);
+    Pool pool = onePool(member2);
+    RecordingObserver observer = new RecordingObserver();
+    try {
+      ExecutionException e =
+          assertThrows(
+              ExecutionException.class,
+              () ->
+                  await(
+                      GuardedTransactions.run(
+                          pool,
+                          OPERATION,
+                          observer,
+                          conn ->
+                              conn.preparedQuery(UPDATE)
+                                  .execute(Tuple.of(2))
+                                  .compose(ignored -> offEventLoop(() -> conflictingCommitOnMember1(member2))))));
+      Throwable failure = e.getCause();
+      assertFalse(failure instanceof CommitOutcomeUnknownException, String.valueOf(failure));
+      assertTrue(
+          failure instanceof HiddenRollbackException
+              || (failure instanceof MySQLException && ((MySQLException) failure).getErrorCode() == 1213),
+          String.valueOf(failure));
+      assertAutocommit(pool);
+      assertEquals(
+          TransactionEvent.ConnectionDisposition.RETURNED, observer.single().connection(), observer.single().toString());
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(1, value(member2), "the winner's");
+  }
+
+  // ---------------- FIX-11: the body's connection ----------------
+
+  /**
+   * The body writes, then closes its connection, uncommitted: the close is refused, and the transaction rolled back.
+   * Its connection is given back clean, and reused: nothing it wrote committed, by a restore or anything after.
+   */
+  @Test
+  void aBodyClosingItsConnectionCommitsNothingAndLeavesItClean() throws Exception {
+    Pool pool = onePool(member1());
+    RecordingObserver observer = new RecordingObserver();
+    try {
+      long before = connectionId(pool);
+      ExecutionException e =
+          assertThrows(
+              ExecutionException.class,
+              () ->
+                  await(
+                      GuardedTransactions.run(
+                          pool,
+                          OPERATION,
+                          observer,
+                          conn ->
+                              updateThenInsert(conn)
+                                  .compose(ignored -> conn.close().recover(error -> Future.succeededFuture())))));
+      assertInstanceOf(IllegalStateException.class, e.getCause(), String.valueOf(e.getCause()));
+      assertEvent(
+          observer.single(), TransactionEvent.Outcome.ROLLED_BACK, TransactionEvent.ConnectionDisposition.RETURNED);
+      assertEquals(before, connectionId(pool), "given back, and reused");
+      assertAutocommit(pool);
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(0, value(member1()), "nothing committed");
+    assertEquals(0, inserted(member1()), "nothing committed");
+  }
+
+  /**
+   * Failures of every kind, over and over, on one connection, then a commit: each time given back clean, never
+   * discarded, its body's connection no longer in a transaction; only the last commits.
+   */
+  @Test
+  void repeatedFailuresLeaveTheConnectionClean() throws Exception {
+    Pool pool = onePool(member1());
+    RecordingObserver observer = new RecordingObserver();
+    List<SqlConnection> bodies = new ArrayList<>();
+    List<Function<SqlConnection, Future<Void>>> failing =
+        List.of(
+            GuardedTransactionsIT::insertThenFail,
+            conn -> updateThenInsert(conn).compose(ignored -> conn.query("SELECT * FROM no_such_table").execute())
+                .mapEmpty(),
+            conn -> {
+              throw new IllegalStateException("thrown");
+            },
+            conn -> updateThenInsert(conn).compose(ignored -> conn.close().recover(error -> Future.succeededFuture())));
+    try {
+      long before = connectionId(pool);
+      for (int round = 0; round < 20; round++) {
+        Function<SqlConnection, Future<Void>> each = failing.get(round % failing.size());
+        assertThrows(
+            ExecutionException.class,
+            () ->
+                await(
+                    GuardedTransactions.run(
+                        pool,
+                        OPERATION,
+                        observer,
+                        conn -> {
+                          bodies.add(conn);
+                          return each.apply(conn);
+                        })));
+        assertEquals(0, inserted(member1()), "round " + round);
+      }
+      await(GuardedTransactions.run(pool, OPERATION, observer, GuardedTransactionsIT::updateThenInsert));
+      for (TransactionEvent event : observer.events()) {
+        assertEquals(TransactionEvent.ConnectionDisposition.RETURNED, event.connection(), event.toString());
+      }
+      for (SqlConnection body : bodies) {
+        assertFalse(GuardedTransactions.inTransaction(body));
+      }
+      assertEquals(before, connectionId(pool), "the one connection throughout");
+      assertAutocommit(pool);
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(2, value(member1()));
+    assertEquals(1, inserted(member1()));
+  }
+
+  /** A connection with autocommit off, outside the guard, isn't in a transaction anyone will end. */
+  @Test
+  void anUnguardedConnectionWithAutocommitOffIsntInATransaction() throws Exception {
+    SqlConnection conn = connect(member1());
+    try {
+      await(conn.query("SET autocommit = 0").execute());
+      assertFalse(GuardedTransactions.inTransaction(conn));
+      await(conn.query("ROLLBACK").execute());
+    } finally {
+      await(conn.close());
+    }
+  }
+
+  /**
+   * A connection that doesn't allow several statements a query: the prologue fails as a whole, the body never runs,
+   * and the cleanup fails too, so the connection is discarded. The pool's next is a new one, with autocommit.
+   */
+  @Test
+  void withoutSeveralStatementsAQueryTheBodyNeverRunsAndTheConnectionIsDiscarded() throws Exception {
+    Pool pool = onePool(member1());
+    RecordingObserver observer = new RecordingObserver();
+    try {
+      SqlConnection conn = await(pool.getConnection());
+      long before;
+      try {
+        await(MySQLConnection.cast(conn).setOption(MySQLSetOption.MYSQL_OPTION_MULTI_STATEMENTS_OFF));
+        before = await(conn.query("SELECT CONNECTION_ID()").execute()).iterator().next().getLong(0);
+      } finally {
+        await(conn.close());
+      }
+      AtomicBoolean ran = new AtomicBoolean();
+      ExecutionException e =
+          assertThrows(
+              ExecutionException.class,
+              () ->
+                  await(
+                      GuardedTransactions.run(
+                          pool,
+                          OPERATION,
+                          observer,
+                          body -> {
+                            ran.set(true);
+                            return updateThenInsert(body);
+                          })));
+      assertInstanceOf(MySQLException.class, e.getCause(), String.valueOf(e.getCause()));
+      assertFalse(ran.get(), "the body never ran");
+      assertEvent(
+          observer.single(), TransactionEvent.Outcome.NOT_STARTED, TransactionEvent.ConnectionDisposition.DISCARDED);
+      assertNotEquals(before, connectionId(pool), "the connection was discarded");
+      assertAutocommit(pool);
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(0, value(member1()));
+    assertEquals(0, inserted(member1()));
   }
 
   /** A body that fails, on a healthy connection: rolled back, and the connection given back. */
@@ -1240,6 +1547,21 @@ public class GuardedTransactionsIT {
   private static void assertConflict(ExecutionException e) {
     MySQLException error = assertInstanceOf(MySQLException.class, e.getCause(), String.valueOf(e.getCause()));
     assertEquals(1213, error.getErrorCode(), error.getMessage());
+  }
+
+  /**
+   * Whether the member loses a conflict reported to a statement's close, as PXC does. MariaDB Galera keeps it for the
+   * next command that has a reply. Told by the server, not by trying: a test of a swallowed conflict then checks
+   * exactly what its server does, and one that stopped swallowing would be seen.
+   */
+  private static boolean swallowsConflicts(MySQLConnectOptions member) throws Exception {
+    SqlConnection conn = connect(member);
+    try {
+      String version = await(conn.query("SELECT VERSION()").execute()).iterator().next().getString(0);
+      return !version.contains("MariaDB");
+    } finally {
+      await(conn.close());
+    }
   }
 
   private static int value(MySQLConnectOptions member) throws Exception {

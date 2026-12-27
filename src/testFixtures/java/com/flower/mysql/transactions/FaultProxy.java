@@ -39,6 +39,8 @@ import javax.annotation.Nullable;
  *       forwarding it. The reply must be OK, so the commit has happened: an error (e.g. a Galera certification
  *       failure, 1213) fails the arming's future with it, as the test wouldn't be testing what it means to.
  *   <li>{@link Fault#SILENT_ROLLBACK}: sends {@code ROLLBACK} in its place, and passes the server's OK back.
+ *   <li>{@link Fault#CUT_BEFORE_COMMIT}: forwards what its query sends before it, passes those replies back, and
+ *       closes both sides without forwarding it.
  * </ul>
  *
  * <p>{@link Fault#HIDDEN_ROLLBACK} applies earlier: right after the statement with the marker has run.
@@ -52,13 +54,28 @@ import javax.annotation.Nullable;
  *
  * <p>It reads the MySQL protocol's packets without TLS or compression, Vert.x's defaults: commands are the packets
  * with sequence number 0. Each arming applies once. Everything else passes through unchanged.
+ *
+ * <p>A query may hold several statements, separated by semicolons, as the guard packs its own (FIX-11): each is
+ * tracked, {@link #reject}ed and {@link #forwarded logged} on its own. A COMMIT among them is faulted as one sent
+ * alone; its reply is the one after those of the statements before it. Semicolons inside a statement's literals
+ * aren't told apart: the statements tests send have none.
  */
 public final class FaultProxy implements AutoCloseable {
   public enum Fault {
     /** The commit never reaches the server: it rolls back the transaction when the connection closes. */
     DROP_COMMIT,
-    /** The server commits; its reply is lost. */
+    /**
+     * The server commits; its reply is lost. Sent with statements before it in one query, as the guard's release, their
+     * replies reach the client first.
+     */
     LOSE_COMMIT_REPLY,
+    /**
+     * The statements sent before the COMMIT in its query, e.g. the guard's release, reach the server, and their
+     * replies the client, as if more were to follow; then both sides are closed, the COMMIT never forwarded, so the
+     * server rolls back. As a connection lost after the release's acknowledgement, the COMMIT not yet run. Alone in its
+     * query, the COMMIT is dropped as {@link #DROP_COMMIT} drops it.
+     */
+    CUT_BEFORE_COMMIT,
     /**
      * The server rolls the transaction back instead, and the client gets the rollback's OK: a COMMIT that succeeds
      * without committing anything.
@@ -393,8 +410,18 @@ public final class FaultProxy implements AutoCloseable {
     boolean inTransaction;
     /** The arming this connection's current transaction took. */
     @Nullable Armed taken;
-    /** Set once the COMMIT went through under LOSE_COMMIT_REPLY: the next server packet is its reply. */
+    /**
+     * Set once the COMMIT went through under LOSE_COMMIT_REPLY: its reply, after {@link #repliesBeforeCommit} others,
+     * is lost.
+     */
     @Nullable volatile Armed losingReply;
+    /**
+     * Set once the statements before a COMMIT went through under CUT_BEFORE_COMMIT: after their replies, {@link
+     * #repliesBeforeCommit} of them, the connection is cut.
+     */
+    @Nullable volatile Armed cuttingBeforeCommit;
+    /** Replies to pass before a COMMIT's, of the statements sent before it in its query. */
+    volatile int repliesBeforeCommit;
     final int id = linkIds.incrementAndGet();
     /** Whether a statement of it is held: {@link #down} spares it meanwhile. */
     volatile boolean held;
@@ -464,7 +491,47 @@ public final class FaultProxy implements AutoCloseable {
             swallowed.complete(packet);
             continue;
           }
+          Armed cutting = cuttingBeforeCommit;
+          if (cutting != null) {
+            boolean ok = payloadLength(packet) > 0 && packet[4] == 0;
+            if (ok && --repliesBeforeCommit > 0) {
+              out.write(packet);
+              out.flush();
+              continue;
+            }
+            if (ok) {
+              // The last statement before the COMMIT: the client waits for more, which never comes
+              out.write(withMoreResults(packet));
+              out.flush();
+            }
+            boolean held = holdThen(cutting);
+            boolean last = ok && rearm(cutting);
+            cut();
+            if (!held) {
+              cutting.applied.completeExceptionally(new IllegalStateException("Already holding"));
+            } else if (!ok) {
+              cutting.applied.completeExceptionally(
+                  new IllegalStateException("A statement before the COMMIT failed: " + reply(packet)));
+            } else if (last) {
+              cutting.applied.complete(null);
+            }
+            return;
+          }
           Armed losing = losingReply;
+          if (losing != null && repliesBeforeCommit > 0) {
+            if (payloadLength(packet) > 0 && packet[4] == 0) {
+              // A statement's before the COMMIT, in its query: passed
+              repliesBeforeCommit--;
+              out.write(packet);
+              out.flush();
+              continue;
+            }
+            // It failed: the COMMIT never ran
+            cut();
+            losing.applied.completeExceptionally(
+                new IllegalStateException("The COMMIT never ran, a statement before it failed: " + reply(packet)));
+            return;
+          }
           if (losing != null) {
             // The COMMIT's reply: lost
             boolean committed = payloadLength(packet) > 0 && packet[4] == 0;
@@ -544,53 +611,66 @@ public final class FaultProxy implements AutoCloseable {
     @Nullable
     private byte[] onCommand(byte[] packet) throws IOException {
       int command = packet[4] & 0xff;
-      if (command == COM_QUERY && rejected.contains(text(packet, 5))) {
-        return packet(0, query(REJECTS + text(packet, 5)));
-      }
       if (command == COM_QUERY) {
-        String sql = text(packet, 5);
-        String statement = sql.strip().toUpperCase(Locale.ROOT);
-        if (statement.equals("BEGIN") || statement.startsWith("START TRANSACTION")) {
-          giveBack();
-          inTransaction = true;
-        } else if (statement.equals("COMMIT")) {
-          Armed fault = taken;
-          inTransaction = false;
-          taken = null;
-          if (fault != null && fault.commitHold != null) {
-            awaitHeld(fault.commitHold);
-          } else if (fault != null) {
-            if (fault.fault == Fault.DROP_COMMIT) {
-              boolean held = holdThen(fault);
-              boolean last = rearm(fault);
-              cut();
-              if (!held) {
-                fault.applied.completeExceptionally(new IllegalStateException("Already holding"));
-              } else if (last) {
-                fault.applied.complete(null);
-              }
-              return null;
-            }
-            if (fault.fault == Fault.SILENT_ROLLBACK) {
-              if (rearm(fault)) {
-                fault.applied.complete(null);
-              }
-              return packet(0, ROLLBACK);
-            }
-            if (fault.fault == Fault.HIDDEN_ROLLBACK) {
-              // Applied already, or the marker's statement never ran: the COMMIT goes on
-              return packet;
-            }
-            losingReply = fault;
+        List<String> statements = statements(text(packet, 5));
+        boolean rewritten = false;
+        for (int i = 0; i < statements.size(); i++) {
+          String sql = statements.get(i);
+          if (rejected.contains(sql)) {
+            // Fails, and ends the query: what follows it would never run, and isn't forwarded
+            List<String> sent = new ArrayList<>(statements.subList(0, i));
+            sent.add(REJECTS + sql);
+            return packet(0, query(String.join("; ", sent)));
           }
-        } else if (statement.equals("ROLLBACK")) {
-          // E.g. a write retried after a deadlock: its retry is the transaction to cut
-          giveBack();
-          inTransaction = false;
-        } else {
-          sent(sql);
-          ran(sql);
+          String statement = sql.toUpperCase(Locale.ROOT);
+          if (statement.equals("BEGIN") || statement.startsWith("START TRANSACTION")) {
+            giveBack();
+            inTransaction = true;
+          } else if (statement.equals("COMMIT")) {
+            Armed fault = taken;
+            inTransaction = false;
+            taken = null;
+            if (fault != null && fault.commitHold != null) {
+              awaitHeld(fault.commitHold);
+            } else if (fault != null) {
+              if (fault.fault == Fault.DROP_COMMIT || fault.fault == Fault.CUT_BEFORE_COMMIT && i == 0) {
+                boolean held = holdThen(fault);
+                boolean last = rearm(fault);
+                cut();
+                if (!held) {
+                  fault.applied.completeExceptionally(new IllegalStateException("Already holding"));
+                } else if (last) {
+                  fault.applied.complete(null);
+                }
+                return null;
+              }
+              if (fault.fault == Fault.CUT_BEFORE_COMMIT) {
+                repliesBeforeCommit = i;
+                cuttingBeforeCommit = fault;
+                return packet(0, query(String.join("; ", statements.subList(0, i))));
+              }
+              if (fault.fault == Fault.SILENT_ROLLBACK) {
+                if (rearm(fault)) {
+                  fault.applied.complete(null);
+                }
+                statements.set(i, "ROLLBACK");
+                rewritten = true;
+              } else if (fault.fault != Fault.HIDDEN_ROLLBACK) {
+                // HIDDEN_ROLLBACK: applied already, or the marker's statement never ran, and the COMMIT goes on
+                repliesBeforeCommit = i;
+                losingReply = fault;
+              }
+            }
+          } else if (statement.equals("ROLLBACK")) {
+            // E.g. a write retried after a deadlock: its retry is the transaction to cut
+            giveBack();
+            inTransaction = false;
+          } else {
+            sent(sql);
+            ran(sql);
+          }
         }
+        return rewritten ? packet(0, query(String.join("; ", statements))) : packet;
       } else if (command == COM_STMT_PREPARE) {
         String sql = text(packet, 5);
         pendingPrepare = sql;
@@ -609,7 +689,11 @@ public final class FaultProxy implements AutoCloseable {
       int command = packet[4] & 0xff;
       String entry;
       if (command == COM_QUERY) {
-        entry = "Q:" + text(packet, 5);
+        // Each statement of a query on its own
+        for (String statement : statements(text(packet, 5))) {
+          forwarded.add(id + " Q:" + statement);
+        }
+        return;
       } else if (command == COM_STMT_PREPARE) {
         entry = "P:" + text(packet, 5);
       } else if (command == COM_STMT_EXECUTE && payloadLength(packet) >= 5) {
@@ -701,6 +785,32 @@ public final class FaultProxy implements AutoCloseable {
       throw new EOFException();
     }
     return packet;
+  }
+
+  /** A query's statements, separated by semicolons, each stripped. */
+  static List<String> statements(String sql) {
+    List<String> statements = new ArrayList<>();
+    for (String statement : sql.split(";")) {
+      if (!statement.isBlank()) {
+        statements.add(statement.strip());
+      }
+    }
+    return statements;
+  }
+
+  /**
+   * An OK packet saying more results follow ({@code SERVER_MORE_RESULTS_EXISTS}): after its affected rows and last
+   * insert id, each a length-encoded integer, come its status flags.
+   */
+  private static byte[] withMoreResults(byte[] packet) {
+    byte[] more = packet.clone();
+    int at = 5;
+    for (int field = 0; field < 2; field++) {
+      int first = more[at] & 0xff;
+      at += first < 0xfb ? 1 : first == 0xfc ? 3 : first == 0xfd ? 4 : 9;
+    }
+    more[at] |= 0x08;
+    return more;
   }
 
   /** A reply, for messages: OK, or an error's code, state and message. */
